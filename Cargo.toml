@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/matrix-core",
+    "crates/matrix-guest-agent",
+    "crates/matrixvmd",
+    "crates/matrixvm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+libc = "0.2"
+matrix-core = { path = "crates/matrix-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
