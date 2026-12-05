@@ -1,0 +1,919 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    net::Ipv4Addr,
+    os::unix::net::SocketAddr,
+    path::{Component, Path, PathBuf},
+    process::Child,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use matrix_core::{
+    ch::{self, Disk},
+    http::{Request, Response},
+    model::{
+        AgentManifest, ArtifactDigests, AuditEvent, BootRequest, CreateAgent, CreateTask,
+        DEFAULT_EXEC_TIMEOUT, ExecOperation, ExecRequest, ExecResult, MAX_EXEC_TIMEOUT,
+        OperationTiming, TaskManifest, VmOperation, VmRecord, VmState, VmStatus,
+    },
+    net::{self, IpPool},
+    storage,
+    telemetry::{AuditLogger, SpanRecorder, timestamp_ms},
+    vsock::{self, GuestRequest},
+};
+use serde_json::{Value, json};
+
+use crate::process;
+
+const VM_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct ApiError {
+    status: u16,
+    error: anyhow::Error,
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+impl ApiError {
+    fn new(status: u16, error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+        }
+    }
+
+    fn message(status: u16, message: &str) -> Self {
+        Self::new(status, anyhow::anyhow!("{message}"))
+    }
+
+    fn from_image(error: anyhow::Error) -> Self {
+        let status = if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists)
+        {
+            409
+        } else {
+            400
+        };
+        Self::new(status, error)
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::new(500, error)
+    }
+}
+
+impl From<io::Error> for ApiError {
+    fn from(error: io::Error) -> Self {
+        Self::new(500, error)
+    }
+}
+
+struct Vm {
+    dir: PathBuf,
+    record: Mutex<VmRecord>,
+    lifecycle: Mutex<()>,
+    exec_gate: RwLock<()>,
+    child: Mutex<Option<Child>>,
+    journal: AuditLogger,
+}
+
+impl Vm {
+    fn new(dir: PathBuf, record: VmRecord) -> Self {
+        Self {
+            journal: AuditLogger::new(&dir),
+            dir,
+            record: Mutex::new(record),
+            lifecycle: Mutex::new(()),
+            exec_gate: RwLock::new(()),
+            child: Mutex::new(None),
+        }
+    }
+
+    fn record(&self) -> VmRecord {
+        self.record.lock().unwrap().clone()
+    }
+
+    fn save(&self, mut record: VmRecord) -> Result<VmRecord> {
+        record.updated_at = timestamp_ms();
+        let mut current = self.record.lock().unwrap();
+        storage::write_json(&self.dir.join("vm.json"), &record)?;
+        *current = record.clone();
+        Ok(record)
+    }
+
+    fn audit(&self, record: &VmRecord, event: &str, details: Value) {
+        if let Err(error) = self.journal.audit(&AuditEvent {
+            timestamp_ms: timestamp_ms(),
+            event,
+            vm_id: &record.id,
+            state: record.state,
+            digests: &record.digests,
+            details,
+        }) {
+            eprintln!("VM {} audit log: {error:#}", record.id);
+        }
+    }
+
+    fn timing(&self, timing: &OperationTiming) {
+        if let Err(error) = self.journal.timing(timing) {
+            eprintln!("VM {} timing log: {error:#}", timing.vm_id);
+        }
+    }
+
+    fn ch(&self) -> ch::Client {
+        ch::Client::new(self.dir.join("ch.sock"))
+    }
+
+    fn guest(&self) -> vsock::Client {
+        vsock::Client::new(self.dir.join("vsock.sock"))
+    }
+}
+
+#[derive(Default)]
+struct NetworkPool {
+    ips: IpPool,
+    taps: HashSet<String>,
+}
+
+impl NetworkPool {
+    fn allocate(&mut self, tap: &str) -> Result<Ipv4Addr> {
+        ensure!(!self.taps.contains(tap), "TAP name collision for {tap}");
+        let ip = self.ips.allocate()?;
+        self.taps.insert(tap.into());
+        Ok(ip)
+    }
+
+    fn recover(&mut self, record: &VmRecord) -> Result<()> {
+        if record.template {
+            return Ok(());
+        }
+        let ip = record.ip.context("live VM is missing its IP")?;
+        let tap = record.tap.as_ref().context("live VM is missing its TAP")?;
+        ensure!(
+            *tap == net::tap_name(&record.id),
+            "unexpected TAP {tap} for {}",
+            record.id
+        );
+        ensure!(!self.taps.contains(tap), "duplicate live TAP {tap}");
+        self.ips.reserve(ip)?;
+        self.taps.insert(tap.clone());
+        Ok(())
+    }
+
+    fn release(&mut self, ip: Ipv4Addr, tap: &str) {
+        self.ips.release(ip);
+        self.taps.remove(tap);
+    }
+}
+
+pub struct Daemon {
+    data: PathBuf,
+    ch_bin: PathBuf,
+    vms: RwLock<BTreeMap<String, Arc<Vm>>>,
+    net: Mutex<NetworkPool>,
+}
+
+impl Daemon {
+    pub fn open(data: PathBuf, ch_bin: PathBuf) -> Result<Self> {
+        let vm_dir = data.join("vms");
+        fs::create_dir_all(&vm_dir)?;
+        let mut vms = BTreeMap::new();
+        for entry in fs::read_dir(&vm_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() || !path.join("vm.json").try_exists()? {
+                continue;
+            }
+            let record: VmRecord = storage::read_json(&path.join("vm.json"))?;
+            storage::validate_name(&record.id)?;
+            ensure!(
+                entry.file_name() == std::ffi::OsStr::new(&record.id),
+                "VM record ID differs from directory name"
+            );
+            vms.insert(record.id.clone(), Arc::new(Vm::new(path, record)));
+        }
+        let daemon = Self {
+            data,
+            ch_bin,
+            vms: RwLock::new(vms),
+            net: Mutex::new(NetworkPool::default()),
+        };
+        daemon.recover()?;
+        Ok(daemon)
+    }
+
+    fn recover(&self) -> Result<()> {
+        let mut cleanup = Vec::new();
+        for vm in self.vms.read().unwrap().values() {
+            let mut record = vm.record();
+            let socket = vm.dir.join("ch.sock");
+            if matches!(record.state, VmState::Running | VmState::Paused)
+                && let Some(pid) = process::locate(&socket, record.pid)?
+                && let Ok(info) = vm.ch().vm_info()
+                && matches!(info.state.as_str(), "Running" | "Paused")
+            {
+                self.net.lock().unwrap().recover(&record)?;
+                let state = if info.state == "Running" {
+                    VmState::Running
+                } else {
+                    VmState::Paused
+                };
+                if record.pid != Some(pid) || record.state != state {
+                    record.pid = Some(pid);
+                    record.state = state;
+                    record = vm.save(record)?;
+                }
+                vm.audit(&record, "vm_recovered", json!({ "pid": pid }));
+                continue;
+            }
+            cleanup.push(Arc::clone(vm));
+        }
+
+        for vm in cleanup {
+            let mut record = vm.record();
+            let socket = vm.dir.join("ch.sock");
+            let pid = process::locate(&socket, record.pid)?;
+            if pid.is_some() {
+                if let Err(error) = vm.ch().vmm_shutdown() {
+                    eprintln!("VM {} recovery vmm.shutdown: {error:#}", record.id);
+                }
+                if process::wait_or_kill(&vm.child, &socket, pid)? {
+                    eprintln!(
+                        "VM {} recovery forcibly stopped Cloud Hypervisor",
+                        record.id
+                    );
+                }
+            }
+            if let Some(tap) = &record.tap {
+                ensure!(
+                    *tap == net::tap_name(&record.id),
+                    "unexpected TAP {tap} for {}",
+                    record.id
+                );
+                if !self.net.lock().unwrap().taps.contains(tap) {
+                    net::delete_tap(tap)?;
+                }
+            }
+            clear_sockets(&vm.dir)?;
+            if record.state == VmState::Starting {
+                remove_file(&vm.dir.join("rw.ext4"))?;
+            }
+            if !matches!(record.state, VmState::Failed | VmState::Stopped)
+                || pid.is_some()
+                || record.pid.is_some()
+                || record.tap.is_some()
+                || record.ip.is_some()
+                || record.mac.is_some()
+            {
+                record.state = match record.state {
+                    VmState::Stopping | VmState::Stopped => VmState::Stopped,
+                    _ => VmState::Failed,
+                };
+                record.pid = None;
+                record.ip = None;
+                record.mac = None;
+                record.tap = None;
+                let reason = "recovered inactive or interrupted VM";
+                if record.state == VmState::Failed {
+                    record.error = Some(reason.into());
+                }
+                let record = vm.save(record)?;
+                vm.audit(&record, "vm_recovered", json!({ "reason": reason }));
+            }
+        }
+        for tap in net::existing_taps()? {
+            if !self.net.lock().unwrap().taps.contains(&tap) {
+                net::delete_tap(&tap)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_all(&self) {
+        let vms: Vec<_> = self.vms.read().unwrap().values().cloned().collect();
+        for vm in vms {
+            let record = vm.record();
+            if matches!(
+                record.state,
+                VmState::Starting | VmState::Running | VmState::Paused | VmState::Stopping
+            ) || record.pid.is_some()
+                || record.tap.is_some()
+            {
+                match self.shutdown(&vm) {
+                    Ok(_) => (),
+                    Err(error) => eprintln!(
+                        "VM {} shutdown on daemon exit: {:#}",
+                        vm.record().id,
+                        error.error
+                    ),
+                }
+            }
+        }
+    }
+
+    pub fn dispatch(&self, request: Request) -> Response {
+        match self.route(request) {
+            Ok(response) => response,
+            Err(error) => Response::error(error.status, &format!("{:#}", error.error)),
+        }
+    }
+
+    fn route(&self, request: Request) -> ApiResult<Response> {
+        let (path, query) = request
+            .target
+            .split_once('?')
+            .unwrap_or((&request.target, ""));
+        let segments: Vec<_> = path.split('/').collect();
+        let images = self.data.join("images");
+        let response = match (request.method.as_str(), segments.as_slice()) {
+            ("POST", ["", "v1", "images", "tasks"]) => {
+                let input: CreateTask = body(&request)?;
+                validate_path(&input.workdir)?;
+                validate_env(&input.env)?;
+                let manifest =
+                    storage::create_task(&images, input).map_err(ApiError::from_image)?;
+                Response::from_json(201, &manifest)?
+            }
+            ("POST", ["", "v1", "images", "agents"]) => {
+                let input: CreateAgent = body(&request)?;
+                validate_path(&input.bin_dir)?;
+                if !Path::new(&input.bin_dir).starts_with("/opt/agent") {
+                    return Err(ApiError::message(
+                        400,
+                        "agent bin_dir must be under /opt/agent",
+                    ));
+                }
+                validate_env(&input.env)?;
+                let manifest =
+                    storage::create_agent(&images, input).map_err(ApiError::from_image)?;
+                Response::from_json(201, &manifest)?
+            }
+            ("GET", ["", "v1", "images"]) => {
+                Response::from_json(200, &storage::list_images(&images)?)?
+            }
+            ("POST", ["", "v1", "vms", "boot"]) => {
+                Response::from_json(201, &self.boot(body(&request)?)?)?
+            }
+            ("POST", ["", "v1", "vms", id, "shutdown"]) => {
+                Response::from_json(200, &self.shutdown(self.vm(id)?.as_ref())?)?
+            }
+            ("POST", ["", "v1", "vms", id, "exec"]) => {
+                Response::from_json(200, &self.exec(self.vm(id)?.as_ref(), body(&request)?)?)?
+            }
+            ("GET", ["", "v1", "vms"]) => {
+                let vms: Vec<_> = self
+                    .vms
+                    .read()
+                    .unwrap()
+                    .values()
+                    .map(|vm| vm.record())
+                    .collect();
+                Response::from_json(200, &vms)?
+            }
+            ("GET", ["", "v1", "vms", id]) => {
+                let vm = self.vm(id)?;
+                let timings = if query == "timings=true" {
+                    Some(vm.journal.timings()?)
+                } else {
+                    None
+                };
+                Response::from_json(
+                    200,
+                    &VmStatus {
+                        vm: vm.record(),
+                        timings,
+                    },
+                )?
+            }
+            _ => return Err(ApiError::message(404, "unknown endpoint")),
+        };
+        Ok(response)
+    }
+
+    fn vm(&self, id: &str) -> ApiResult<Arc<Vm>> {
+        self.vms
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ApiError::message(404, "unknown VM"))
+    }
+
+    fn boot(&self, input: BootRequest) -> ApiResult<VmOperation> {
+        let mut spans = SpanRecorder::new();
+        let memory_bytes = input
+            .mem_mib
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes != 0)
+            .ok_or_else(|| ApiError::message(400, "invalid mem_mib"))?;
+        if input.vcpus == 0 {
+            return Err(ApiError::message(400, "vcpus must be at least 1"));
+        }
+        let images = self.data.join("images");
+        let manifests = match (input.template, &input.task, &input.agent) {
+            (true, None, None) => None,
+            (false, Some(task), Some(agent)) => {
+                let task =
+                    storage::task_manifest(&images, task).map_err(|err| ApiError::new(400, err))?;
+                let agent = storage::agent_manifest(&images, agent)
+                    .map_err(|err| ApiError::new(400, err))?;
+                Some((task, agent))
+            }
+            _ => {
+                return Err(ApiError::message(
+                    400,
+                    "provide both task and agent, or use template mode",
+                ));
+            }
+        };
+        let id = input
+            .id
+            .unwrap_or_else(|| format!("vm-{}", storage::new_id()));
+        storage::validate_name(&id).map_err(|err| ApiError::new(400, err))?;
+        let dir = self.data.join("vms").join(&id);
+        for socket in ["ch.sock", "vsock.sock"] {
+            SocketAddr::from_pathname(dir.join(socket)).map_err(|err| ApiError::new(400, err))?;
+        }
+        if let Err(error) = fs::create_dir(&dir) {
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                ApiError::message(409, "VM ID already exists")
+            } else {
+                error.into()
+            });
+        }
+
+        let now = timestamp_ms();
+        let mut record = VmRecord {
+            id: id.clone(),
+            state: VmState::Starting,
+            template: input.template,
+            task: input.task,
+            agent: input.agent,
+            vcpus: input.vcpus,
+            mem_mib: input.mem_mib,
+            pid: None,
+            ip: None,
+            mac: None,
+            tap: None,
+            created_at: now,
+            updated_at: now,
+            digests: ArtifactDigests::default(),
+            error: None,
+        };
+        let vm = Arc::new(Vm::new(dir, record.clone()));
+        if let Err(error) = vm.save(record.clone()) {
+            let _ = fs::remove_dir(&vm.dir);
+            return Err(error.into());
+        }
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        self.vms.write().unwrap().insert(id, Arc::clone(&vm));
+        vm.audit(&record, "vm_starting", Value::Null);
+
+        let mut tap_created = false;
+        let result = self.start_vm(
+            &vm,
+            &mut record,
+            manifests,
+            memory_bytes,
+            &mut spans,
+            &mut tap_created,
+        );
+        if let Err(error) = result {
+            let mut warnings = vec![];
+            self.rollback_boot(&vm, &mut record, tap_created, &mut warnings);
+            record.state = VmState::Failed;
+            record.error = Some(format!("{error:#}"));
+            vm.save(record.clone())?;
+            let timing = spans.finish("boot", &record);
+            vm.timing(&timing);
+            vm.audit(&record, "vm_boot_failed", json!({ "error": record.error, "warnings": warnings, "duration_ms": timing.total_ms }));
+            for warning in warnings {
+                eprintln!("VM {} rollback: {warning}", record.id);
+            }
+            return Err(ApiError::new(502, error));
+        }
+        let timing = spans.finish("boot", &record);
+        vm.timing(&timing);
+        vm.audit(&record, "vm_created", json!({
+            "task": record.task, "agent": record.agent, "template": record.template,
+            "ip": record.ip, "mac": record.mac, "tap": record.tap, "duration_ms": timing.total_ms,
+        }));
+        Ok(VmOperation {
+            vm: record,
+            timing,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn start_vm(
+        &self,
+        vm: &Vm,
+        record: &mut VmRecord,
+        manifests: Option<(TaskManifest, AgentManifest)>,
+        memory_bytes: u64,
+        spans: &mut SpanRecorder,
+        tap_created: &mut bool,
+    ) -> Result<()> {
+        let assets = self.data.join("assets");
+        let kernel = assets.join("vmlinux.bin");
+        let initramfs = assets.join("initramfs.cpio.gz");
+        record.digests = spans.measure("hash_boot_assets", || -> Result<_> {
+            Ok(ArtifactDigests {
+                kernel_sha256: storage::sha256(&kernel)?,
+                initramfs_sha256: storage::sha256(&initramfs)
+                    .context("pack the Stage 1 guest agent with scripts/build-initramfs.sh")?,
+                task_sha256s: manifests
+                    .as_ref()
+                    .map(|(task, _)| {
+                        task.layers
+                            .iter()
+                            .map(|layer| layer.sha256.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                agent_sha256: manifests.as_ref().map(|(_, agent)| agent.sha256.clone()),
+            })
+        })?;
+        *record = vm.save(record.clone())?;
+        let mut disks = Vec::new();
+        let mut task_serials = Vec::new();
+        if let Some((task, agent)) = &manifests {
+            for (index, layer) in task.layers.iter().enumerate() {
+                let serial = format!("task-{index}");
+                task_serials.push(serial.clone());
+                disks.push(Disk {
+                    path: layer.path.clone(),
+                    readonly: true,
+                    serial,
+                });
+            }
+            disks.push(Disk {
+                path: agent.path.clone(),
+                readonly: true,
+                serial: "agent".into(),
+            });
+            let rw = vm.dir.join("rw.ext4");
+            spans.measure("prepare_rw_disk", || {
+                storage::clone_rw_disk(&assets.join("template-rw.ext4"), &rw)
+            })?;
+            disks.push(Disk {
+                path: rw,
+                readonly: false,
+                serial: "rw-scratch".into(),
+            });
+            spans.measure("allocate_network", || -> Result<()> {
+                net::check_bridge()?;
+                let tap = net::tap_name(&record.id);
+                let ip = self.net.lock().unwrap().allocate(&tap)?;
+                record.tap = Some(tap.clone());
+                record.ip = Some(ip);
+                record.mac = Some(net::mac_for(ip));
+                *record = vm.save(record.clone())?;
+                net::create_tap(&tap)?;
+                *tap_created = true;
+                net::attach_tap(&tap)
+            })?;
+            vm.audit(
+                record,
+                "vm_network_attached",
+                json!({ "ip": record.ip, "mac": record.mac, "tap": record.tap }),
+            );
+        }
+        let ch = vm.ch();
+        let child = spans.measure("vmm_spawn", || process::spawn(&self.ch_bin, &vm.dir))?;
+        record.pid = Some(child.id());
+        *vm.child.lock().unwrap() = Some(child);
+        *record = vm.save(record.clone())?;
+        let network = record
+            .tap
+            .as_deref()
+            .zip(record.mac.as_deref())
+            .map(|(tap, mac)| ch::Network { tap, mac });
+        let vsock_path = vm.dir.join("vsock.sock");
+        let serial = vm.dir.join("serial.log");
+        let config = ch::VmConfig {
+            kernel: &kernel,
+            initramfs: &initramfs,
+            vsock: &vsock_path,
+            serial: &serial,
+            vcpus: record.vcpus,
+            memory_bytes,
+            disks,
+            network,
+        };
+        spans.measure("ch_api_ready", || {
+            ch.wait_for_api(|| process::check_child(&vm.child))
+        })?;
+        spans.measure("ch_vm_create", || ch.vm_create(&config))?;
+        spans.measure("ch_vm_boot", || ch.vm_boot())?;
+        vm.audit(
+            record,
+            "vm_disks_attached",
+            json!({ "serials": config.disks.iter().map(|disk| &disk.serial).collect::<Vec<_>>() }),
+        );
+
+        let guest = vm.guest();
+        let ready = spans.measure("vsock_connect", || {
+            guest.wait_ready(Duration::from_secs(30))
+        })?;
+        spans.guest_spans(ready.into_result()?.0);
+        if let Some((task, agent)) = manifests {
+            let mut env = task.env;
+            env.extend(agent.env);
+            let request = GuestRequest::MountSandbox {
+                task_serials,
+                agent_serial: "agent".into(),
+                agent_bin_dir: agent.bin_dir,
+                rw_serial: "rw-scratch".into(),
+                default_env: env,
+                default_workdir: task.workdir,
+            };
+            let response = spans.measure("guest_mount_sandbox", || {
+                guest.call(&request, VM_RPC_TIMEOUT)
+            })?;
+            spans.guest_spans(response.into_result()?.0);
+            let request = GuestRequest::ConfigureNet {
+                ip_cidr: format!("{}/16", record.ip.context("VM has no IP")?),
+                gateway: net::GATEWAY.into(),
+                dns: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+                mac: record.mac.clone(),
+            };
+            let response = spans.measure("guest_configure_net", || {
+                guest.call(&request, VM_RPC_TIMEOUT)
+            })?;
+            spans.guest_spans(response.into_result()?.0);
+        }
+
+        record.state = VmState::Running;
+        *record = vm.save(record.clone())?;
+        Ok(())
+    }
+
+    fn rollback_boot(
+        &self,
+        vm: &Vm,
+        record: &mut VmRecord,
+        tap_created: bool,
+        warnings: &mut Vec<String>,
+    ) {
+        if vm.child.lock().unwrap().is_some() {
+            if let Err(error) = vm.ch().vmm_shutdown() {
+                warnings.push(format!("vmm.shutdown: {error:#}"));
+            }
+            match process::wait_or_kill(&vm.child, &vm.dir.join("ch.sock"), record.pid) {
+                Ok(_) => record.pid = None,
+                Err(error) => {
+                    warnings.push(format!("wait for VMM: {error:#}"));
+                    record.pid = vm.child.lock().unwrap().as_ref().map(Child::id);
+                    return;
+                }
+            }
+        }
+        if let Err(error) = self.cleanup_network(record, tap_created) {
+            warnings.push(format!("clean up network: {error:#}"));
+        }
+        if let Err(error) = clear_sockets(&vm.dir) {
+            warnings.push(format!("clean up sockets: {error:#}"));
+        }
+        if let Err(error) = remove_file(&vm.dir.join("rw.ext4")) {
+            warnings.push(format!("remove failed boot's writable disk: {error:#}"));
+        }
+    }
+
+    fn cleanup_network(&self, record: &mut VmRecord, delete_tap: bool) -> Result<()> {
+        if let (Some(ip), Some(tap)) = (record.ip, record.tap.as_deref()) {
+            if delete_tap {
+                net::delete_tap(tap)?;
+            }
+            self.net.lock().unwrap().release(ip, tap);
+        }
+        record.ip = None;
+        record.tap = None;
+        record.mac = None;
+        Ok(())
+    }
+
+    fn exec(&self, vm: &Vm, request: ExecRequest) -> ApiResult<ExecOperation> {
+        let mut spans = SpanRecorder::new();
+        let _exec = vm.exec_gate.read().unwrap();
+        let record = vm.record();
+        if record.template {
+            return Err(ApiError::message(
+                409,
+                "template VMs cannot execute commands",
+            ));
+        }
+        if record.state != VmState::Running {
+            return Err(ApiError::message(409, "VM is not running"));
+        }
+        if request.cmd.first().is_none_or(String::is_empty)
+            || request.cmd.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(ApiError::message(
+                400,
+                "a command with valid arguments is required",
+            ));
+        }
+        validate_env(&request.env)?;
+        if let Some(workdir) = &request.workdir {
+            validate_path(workdir)?;
+        }
+        let secs = request.timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+        if !(1..=MAX_EXEC_TIMEOUT).contains(&secs) {
+            return Err(ApiError::message(400, "timeout_secs must be in 1..=3600"));
+        }
+        let details = json!({ "cmd": request.cmd, "workdir": request.workdir });
+        let request = GuestRequest::Exec(request);
+        let result: Result<ExecResult> = (|| {
+            let response = spans.measure("guest_exec", || {
+                vm.guest().call(&request, Duration::from_secs(secs + 10))
+            })?;
+            let (guest_spans, payload) = response.into_result()?;
+            spans.guest_spans(guest_spans);
+            Ok(serde_json::from_value(payload)?)
+        })();
+        let timing = spans.finish("exec", &record);
+        vm.timing(&timing);
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                vm.audit(
+                    &record,
+                    "exec_failed",
+                    json!({
+                        "cmd": details["cmd"], "workdir": details["workdir"],
+                        "error": format!("{error:#}"), "duration_ms": timing.total_ms,
+                    }),
+                );
+                return Err(ApiError::new(502, error));
+            }
+        };
+        vm.audit(&record, "exec_completed", json!({
+            "cmd": details["cmd"], "workdir": details["workdir"], "exit_code": result.exit_code,
+            "duration_ms": result.duration_ms, "timed_out": result.timed_out, "output_truncated": result.output_truncated,
+            "stdout": result.stdout.chars().take(512).collect::<String>(),
+            "stderr": result.stderr.chars().take(512).collect::<String>(),
+        }));
+        Ok(ExecOperation { result, timing })
+    }
+
+    fn shutdown(&self, vm: &Vm) -> ApiResult<VmOperation> {
+        let mut spans = SpanRecorder::new();
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        let mut record = vm.record();
+        let previous = record.state;
+        if previous == VmState::Stopped {
+            let timing = spans.finish("shutdown", &record);
+            return Ok(VmOperation {
+                vm: record,
+                timing,
+                warnings: vec![],
+            });
+        }
+        record.state = VmState::Stopping;
+        record = vm.save(record)?;
+        vm.audit(&record, "vm_stopping", Value::Null);
+        // State becomes Stopping before taking the exclusive gate to reject new Execs.
+        let _drained = spans.measure("drain_exec", || vm.exec_gate.write().unwrap());
+        let mut warnings = Vec::new();
+        let ch = vm.ch();
+        let guest_running = match previous {
+            VmState::Running => true,
+            VmState::Paused => {
+                match spans.measure("ch_resume_for_shutdown", || ch.resume_for_shutdown()) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warnings.push(format!(
+                            "could not resume guest to confirm filesystem sync: {error:#}"
+                        ));
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        if guest_running {
+            let result = spans.measure("guest_shutdown_sync", || {
+                vm.guest()
+                    .call(&GuestRequest::Shutdown, VM_RPC_TIMEOUT)?
+                    .into_result()
+            });
+            match result {
+                Ok((guest_spans, _)) => spans.guest_spans(guest_spans),
+                Err(error) => {
+                    warnings.push(format!("guest did not confirm filesystem sync: {error:#}"))
+                }
+            }
+        }
+
+        if record.pid.is_some() {
+            if let Err(error) = spans.measure("ch_vm_shutdown", || ch.vm_shutdown()) {
+                warnings.push(format!("vm.shutdown: {error:#}"));
+            }
+            if let Err(error) = spans.measure("ch_vmm_shutdown", || ch.vmm_shutdown()) {
+                warnings.push(format!("vmm.shutdown: {error:#}"));
+            }
+        }
+        let cleanup: Result<()> = (|| {
+            let forced = spans.measure("vmm_exit_wait", || {
+                process::wait_or_kill(&vm.child, &vm.dir.join("ch.sock"), record.pid)
+            })?;
+            if forced {
+                warnings.push("Cloud Hypervisor did not exit in time and was killed".into());
+            }
+            record.pid = None;
+            spans.measure("cleanup_network", || {
+                self.cleanup_network(&mut record, true)
+            })?;
+            clear_sockets(&vm.dir)?;
+            Ok(())
+        })();
+        if let Err(error) = &cleanup {
+            warnings.push(format!("shutdown cleanup: {error:#}"));
+        }
+        for warning in &warnings {
+            eprintln!("VM {} shutdown: {warning}", record.id);
+        }
+        record.state = if cleanup.is_ok() {
+            VmState::Stopped
+        } else {
+            VmState::Failed
+        };
+        record.error = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        };
+        let record = vm.save(record)?;
+        let timing = spans.finish("shutdown", &record);
+        vm.timing(&timing);
+        vm.audit(
+            &record,
+            if cleanup.is_ok() {
+                "vm_shutdown"
+            } else {
+                "vm_shutdown_failed"
+            },
+            json!({ "warnings": warnings, "duration_ms": timing.total_ms }),
+        );
+        cleanup.map_err(|err| ApiError::new(502, err))?;
+        Ok(VmOperation {
+            vm: record,
+            timing,
+            warnings,
+        })
+    }
+}
+
+fn clear_sockets(dir: &Path) -> Result<()> {
+    for name in ["ch.sock", "vsock.sock"] {
+        remove_file(&dir.join(name))?;
+    }
+    Ok(())
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+fn validate_env(env: &[String]) -> ApiResult<()> {
+    for variable in env {
+        if variable.contains('\0')
+            || variable
+                .split_once('=')
+                .is_none_or(|(name, _)| name.is_empty())
+        {
+            return Err(ApiError::message(400, "environment entries must be K=V"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_path(path: &str) -> ApiResult<()> {
+    let guest_path = Path::new(path);
+    if !guest_path.is_absolute()
+        || path.contains('\0')
+        || guest_path
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return Err(ApiError::message(
+            400,
+            "guest path must be absolute and cannot contain '..'",
+        ));
+    }
+    Ok(())
+}
+
+fn body<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T> {
+    request.json().map_err(|error| ApiError::new(400, error))
+}

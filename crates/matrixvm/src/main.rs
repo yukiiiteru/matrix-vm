@@ -1,0 +1,361 @@
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use matrix_core::{
+    http,
+    model::{
+        AgentManifest, BootRequest, CreateAgent, CreateTask, DEFAULT_AGENT_BIN, DEFAULT_SOCKET,
+        DEFAULT_WORKDIR, ExecOperation, ExecRequest, Images, MAX_EXEC_TIMEOUT, OperationTiming,
+        TaskManifest, TimingSpan, VmOperation, VmRecord, VmStatus, default_mem_mib, default_vcpus,
+    },
+    storage::validate_name,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+#[derive(Parser)]
+#[command(about = "Manage Matrix-VM images and sandbox VMs")]
+struct Cli {
+    #[arg(long, global = true, default_value = DEFAULT_SOCKET)]
+    socket: PathBuf,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
+    Boot {
+        #[arg(long, conflicts_with_all = ["task", "agent"])]
+        template: bool,
+        #[arg(long, required_unless_present = "template")]
+        task: Option<String>,
+        #[arg(long, required_unless_present = "template")]
+        agent: Option<String>,
+        #[arg(long, default_value_t = default_vcpus())]
+        vcpus: u8,
+        #[arg(long, default_value_t = default_mem_mib())]
+        mem_mib: u64,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Exec {
+        id: String,
+        #[arg(long)]
+        workdir: Option<String>,
+        #[arg(long = "env", value_name = "K=V")]
+        env: Vec<String>,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        #[arg(last = true, required = true, value_name = "CMD")]
+        cmd: Vec<String>,
+    },
+    Shutdown {
+        id: String,
+    },
+    List,
+    Status {
+        id: String,
+        #[arg(long)]
+        timings: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCommand {
+    CreateTask {
+        name: String,
+        #[arg(long)]
+        from_dir: PathBuf,
+        #[arg(long = "base-layer", value_name = "EROFS")]
+        base_layers: Vec<PathBuf>,
+        #[arg(long = "env", value_name = "K=V")]
+        env: Vec<String>,
+        #[arg(long, default_value = DEFAULT_WORKDIR)]
+        workdir: String,
+    },
+    CreateAgent {
+        name: String,
+        #[arg(long)]
+        from_dir: PathBuf,
+        #[arg(long, default_value = DEFAULT_AGENT_BIN)]
+        bin_dir: String,
+        #[arg(long = "env", value_name = "K=V")]
+        env: Vec<String>,
+    },
+    List,
+}
+
+fn main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    let client = Client {
+        socket: &cli.socket,
+        json: cli.json,
+    };
+    match cli.command {
+        Command::Image { command } => client.image(command)?,
+        Command::Boot {
+            template,
+            task,
+            agent,
+            vcpus,
+            mem_mib,
+            name,
+        } => {
+            let request = BootRequest {
+                id: name,
+                template,
+                task,
+                agent,
+                vcpus,
+                mem_mib,
+            };
+            let response: VmOperation = client.post("/v1/vms/boot", &request)?;
+            client.vm_operation(&response)?;
+        }
+        Command::Exec {
+            id,
+            workdir,
+            env,
+            timeout_secs,
+            cmd,
+        } => {
+            validate_name(&id)?;
+            let input = ExecRequest {
+                cmd,
+                env,
+                workdir,
+                timeout_secs,
+            };
+            let response: ExecOperation = client.post(&format!("/v1/vms/{id}/exec"), &input)?;
+            if client.json {
+                print_json(&response)?;
+            } else {
+                print!("{}", response.result.stdout);
+                eprint!("{}", response.result.stderr);
+                eprintln!("\n{}", timing_table(&response.timing));
+                if response.result.timed_out {
+                    eprintln!("Command timed out.");
+                }
+                if response.result.output_truncated {
+                    eprintln!("Command output was truncated.");
+                }
+            }
+            return Ok(ExitCode::from(response.result.exit_code.clamp(0, 255) as u8));
+        }
+        Command::Shutdown { id } => {
+            validate_name(&id)?;
+            let response: VmOperation =
+                client.post(&format!("/v1/vms/{id}/shutdown"), &serde_json::json!({}))?;
+            client.vm_operation(&response)?;
+        }
+        Command::List => {
+            let vms: Vec<VmRecord> = client.get("/v1/vms")?;
+            if client.json {
+                print_json(&vms)?;
+            } else {
+                print_vms(&vms);
+            }
+        }
+        Command::Status { id, timings } => {
+            validate_name(&id)?;
+            let suffix = if timings { "?timings=true" } else { "" };
+            let status: VmStatus = client.get(&format!("/v1/vms/{id}{suffix}"))?;
+            if client.json {
+                print_json(&status)?;
+            } else {
+                print_vms(std::slice::from_ref(&status.vm));
+                if let Some(error) = &status.vm.error {
+                    eprintln!("{error}");
+                }
+                for timing in status.timings.iter().flatten() {
+                    println!("\n{}", timing_table(timing));
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+struct Client<'a> {
+    socket: &'a Path,
+    json: bool,
+}
+
+impl Client<'_> {
+    fn get<T: DeserializeOwned>(&self, target: &str) -> Result<T> {
+        self.call("GET", target, &[])
+    }
+
+    fn post<T: DeserializeOwned>(&self, target: &str, body: &impl Serialize) -> Result<T> {
+        self.call("POST", target, &serde_json::to_vec(body)?)
+    }
+
+    fn call<T: DeserializeOwned>(&self, method: &str, target: &str, body: &[u8]) -> Result<T> {
+        let timeout = Duration::from_secs(MAX_EXEC_TIMEOUT + 120);
+        http::call(self.socket, method, target, body, timeout)?.json()
+    }
+
+    fn image(&self, command: ImageCommand) -> Result<()> {
+        match command {
+            ImageCommand::CreateTask {
+                name,
+                from_dir,
+                base_layers,
+                env,
+                workdir,
+            } => {
+                let input = CreateTask {
+                    name,
+                    from_dir: absolute(&from_dir)?,
+                    base_layers: base_layers
+                        .iter()
+                        .map(|path| absolute(path))
+                        .collect::<Result<_>>()?,
+                    env,
+                    workdir,
+                };
+                let task: TaskManifest = self.post("/v1/images/tasks", &input)?;
+                if self.json {
+                    print_json(&task)?;
+                } else {
+                    println!(
+                        "Created task {} with {} layer(s)",
+                        task.name,
+                        task.layers.len()
+                    );
+                    for layer in task.layers {
+                        println!("{}  {}", layer.sha256, layer.path.display());
+                    }
+                }
+            }
+            ImageCommand::CreateAgent {
+                name,
+                from_dir,
+                bin_dir,
+                env,
+            } => {
+                let input = CreateAgent {
+                    name,
+                    from_dir: absolute(&from_dir)?,
+                    bin_dir,
+                    env,
+                };
+                let agent: AgentManifest = self.post("/v1/images/agents", &input)?;
+                if self.json {
+                    print_json(&agent)?;
+                } else {
+                    println!(
+                        "Created agent {}\n{}  {}",
+                        agent.name,
+                        agent.sha256,
+                        agent.path.display()
+                    );
+                }
+            }
+            ImageCommand::List => {
+                let images: Images = self.get("/v1/images")?;
+                if self.json {
+                    print_json(&images)?;
+                } else {
+                    println!("{:<8} {:<24} LAYERS", "TYPE", "NAME");
+                    for task in &images.tasks {
+                        println!("{:<8} {:<24} {}", "task", task.name, task.layers.len());
+                    }
+                    for agent in &images.agents {
+                        println!("{:<8} {:<24} 1", "agent", agent.name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn vm_operation(&self, operation: &VmOperation) -> Result<()> {
+        if self.json {
+            print_json(operation)?;
+        } else {
+            print_vms(std::slice::from_ref(&operation.vm));
+            println!("\n{}", timing_table(&operation.timing));
+            for warning in &operation.warnings {
+                eprintln!("Warning: {warning}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    path.canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn print_vms(vms: &[VmRecord]) {
+    println!(
+        "{:<24} {:<10} {:<20} {:<16} {:<15} PID",
+        "VM", "STATE", "TASK", "AGENT", "IP"
+    );
+    for vm in vms {
+        let task = if vm.template {
+            "(template)"
+        } else {
+            vm.task.as_deref().unwrap_or("-")
+        };
+        println!(
+            "{:<24} {:<10} {:<20} {:<16} {:<15} {}",
+            vm.id,
+            format!("{:?}", vm.state),
+            task,
+            vm.agent.as_deref().unwrap_or("-"),
+            vm.ip.map_or_else(|| "-".into(), |ip| ip.to_string()),
+            vm.pid.map_or_else(|| "-".into(), |pid| pid.to_string()),
+        );
+    }
+}
+
+fn timing_table(timing: &OperationTiming) -> String {
+    use std::fmt::Write;
+    let mut table = format!(
+        "{} {}  {:.2} ms\n",
+        timing.op, timing.vm_id, timing.total_ms
+    );
+    let _ = writeln!(
+        table,
+        "{:<32} {:<7} {:>13} {:>13}",
+        "SPAN", "CLOCK", "OFFSET (MS)", "DURATION (MS)"
+    );
+    for span in &timing.spans {
+        let (name, clock, offset, duration) = match span {
+            TimingSpan::Host {
+                name,
+                start_ms,
+                duration_ms,
+            } => (name, "host", start_ms, duration_ms),
+            TimingSpan::Guest {
+                name,
+                guest_offset_ms,
+                duration_ms,
+                ..
+            } => (name, "guest", guest_offset_ms, duration_ms),
+        };
+        let _ = writeln!(
+            table,
+            "{name:<32} {clock:<7} {offset:>13.2} {duration:>13.2}"
+        );
+    }
+    table
+}
