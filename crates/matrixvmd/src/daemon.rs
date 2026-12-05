@@ -1,3 +1,5 @@
+mod snapshots;
+
 use std::{
     collections::{BTreeMap, HashSet},
     fs, io,
@@ -16,7 +18,8 @@ use matrix_core::{
     model::{
         AgentManifest, ArtifactDigests, AuditEvent, BootRequest, CreateAgent, CreateTask,
         DEFAULT_EXEC_TIMEOUT, ExecOperation, ExecRequest, ExecResult, MAX_EXEC_TIMEOUT,
-        OperationTiming, TaskManifest, VmOperation, VmRecord, VmState, VmStatus,
+        OperationTiming, RestoreRequest, SnapshotRequest, TaskManifest, VmOperation, VmRecord,
+        VmState, VmStatus,
     },
     net::{self, IpPool},
     storage,
@@ -35,6 +38,11 @@ struct ApiError {
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
+
+enum Launch {
+    Boot,
+    Restore,
+}
 
 impl ApiError {
     fn new(status: u16, error: impl Into<anyhow::Error>) -> Self {
@@ -272,6 +280,7 @@ impl Daemon {
             clear_sockets(&vm.dir)?;
             if record.state == VmState::Starting {
                 remove_file(&vm.dir.join("rw.ext4"))?;
+                remove_restore_dir(&vm.dir)?;
             }
             if !matches!(record.state, VmState::Failed | VmState::Stopped)
                 || pid.is_some()
@@ -369,6 +378,14 @@ impl Daemon {
             ("POST", ["", "v1", "vms", "boot"]) => {
                 Response::from_json(201, &self.boot(body(&request)?)?)?
             }
+            ("POST", ["", "v1", "vms", "restore"]) => {
+                let input: RestoreRequest = body(&request)?;
+                Response::from_json(201, &self.restore(input)?)?
+            }
+            ("POST", ["", "v1", "vms", id, "snapshot"]) => {
+                let input: SnapshotRequest = body(&request)?;
+                Response::from_json(201, &self.snapshot(self.vm(id)?.as_ref(), input)?)?
+            }
             ("POST", ["", "v1", "vms", id, "pause"]) => {
                 Response::from_json(200, &self.pause(self.vm(id)?.as_ref())?)?
             }
@@ -421,7 +438,7 @@ impl Daemon {
     }
 
     fn boot(&self, input: BootRequest) -> ApiResult<VmOperation> {
-        let mut spans = SpanRecorder::new();
+        let spans = SpanRecorder::new();
         let memory_bytes = input
             .mem_mib
             .checked_mul(1024 * 1024)
@@ -430,16 +447,9 @@ impl Daemon {
         if input.vcpus == 0 {
             return Err(ApiError::message(400, "vcpus must be at least 1"));
         }
-        let images = self.data.join("images");
         let manifests = match (input.template, &input.task, &input.agent) {
             (true, None, None) => None,
-            (false, Some(task), Some(agent)) => {
-                let task =
-                    storage::task_manifest(&images, task).map_err(|err| ApiError::new(400, err))?;
-                let agent = storage::agent_manifest(&images, agent)
-                    .map_err(|err| ApiError::new(400, err))?;
-                Some((task, agent))
-            }
+            (false, Some(task), Some(agent)) => Some(self.sandbox_images(task, agent)?),
             _ => {
                 return Err(ApiError::message(
                     400,
@@ -447,11 +457,41 @@ impl Daemon {
                 ));
             }
         };
-        let id = input
-            .id
-            .unwrap_or_else(|| format!("vm-{}", storage::new_id()));
-        storage::validate_name(&id).map_err(|err| ApiError::new(400, err))?;
-        let dir = self.data.join("vms").join(&id);
+        let mut record = starting_record(input.id, input.vcpus, input.mem_mib);
+        record.template = input.template;
+        record.task = input.task;
+        record.agent = input.agent;
+        self.launch(
+            record,
+            Launch::Boot,
+            spans,
+            |vm, record, spans, tap_created| {
+                self.start_vm(vm, record, manifests, memory_bytes, spans, tap_created)
+            },
+        )
+    }
+
+    fn sandbox_images(&self, task: &str, agent: &str) -> ApiResult<(TaskManifest, AgentManifest)> {
+        let images = self.data.join("images");
+        let task = storage::task_manifest(&images, task).map_err(|err| ApiError::new(400, err))?;
+        let agent =
+            storage::agent_manifest(&images, agent).map_err(|err| ApiError::new(400, err))?;
+        Ok((task, agent))
+    }
+
+    fn launch(
+        &self,
+        mut record: VmRecord,
+        launch: Launch,
+        mut spans: SpanRecorder,
+        start: impl FnOnce(&Vm, &mut VmRecord, &mut SpanRecorder, &mut bool) -> Result<()>,
+    ) -> ApiResult<VmOperation> {
+        let (op, success, failure) = match launch {
+            Launch::Boot => ("boot", "vm_created", "vm_boot_failed"),
+            Launch::Restore => ("restore", "vm_restored", "vm_restore_failed"),
+        };
+        storage::validate_name(&record.id).map_err(|err| ApiError::new(400, err))?;
+        let dir = self.data.join("vms").join(&record.id);
         for socket in ["ch.sock", "vsock.sock"] {
             SocketAddr::from_pathname(dir.join(socket)).map_err(|err| ApiError::new(400, err))?;
         }
@@ -463,63 +503,51 @@ impl Daemon {
             });
         }
 
-        let now = timestamp_ms();
-        let mut record = VmRecord {
-            id: id.clone(),
-            state: VmState::Starting,
-            template: input.template,
-            snapshot: None,
-            task: input.task,
-            agent: input.agent,
-            vcpus: input.vcpus,
-            mem_mib: input.mem_mib,
-            pid: None,
-            ip: None,
-            mac: None,
-            tap: None,
-            created_at: now,
-            updated_at: now,
-            digests: ArtifactDigests::default(),
-            error: None,
-        };
         let vm = Arc::new(Vm::new(dir, record.clone()));
-        if let Err(error) = vm.save(record.clone()) {
-            let _ = fs::remove_dir(&vm.dir);
-            return Err(error.into());
-        }
+        record = match vm.save(record) {
+            Ok(saved) => saved,
+            Err(error) => {
+                let _ = fs::remove_dir(&vm.dir);
+                return Err(error.into());
+            }
+        };
         let _lifecycle = vm.lifecycle.lock().unwrap();
-        self.vms.write().unwrap().insert(id, Arc::clone(&vm));
+        self.vms
+            .write()
+            .unwrap()
+            .insert(record.id.clone(), Arc::clone(&vm));
         vm.audit(&record, "vm_starting", Value::Null);
 
         let mut tap_created = false;
-        let result = self.start_vm(
-            &vm,
-            &mut record,
-            manifests,
-            memory_bytes,
-            &mut spans,
-            &mut tap_created,
-        );
-        if let Err(error) = result {
+        let outcome = start(&vm, &mut record, &mut spans, &mut tap_created).and_then(|()| {
+            record.state = VmState::Running;
+            record = vm.save(record.clone())?;
+            Ok(())
+        });
+        if let Err(error) = outcome {
             let mut warnings = vec![];
-            self.rollback_boot(&vm, &mut record, tap_created, &mut warnings);
+            self.rollback_launch(&vm, &mut record, tap_created, &mut warnings);
             record.state = VmState::Failed;
             record.error = Some(format!("{error:#}"));
             vm.save(record.clone())?;
-            let timing = spans.finish("boot", &record);
+            let timing = spans.finish(op, &record);
             vm.timing(&timing);
-            vm.audit(&record, "vm_boot_failed", json!({ "error": record.error, "warnings": warnings, "duration_ms": timing.total_ms }));
+            vm.audit(&record, failure, json!({ "error": record.error, "warnings": warnings, "duration_ms": timing.total_ms }));
             for warning in warnings {
                 eprintln!("VM {} rollback: {warning}", record.id);
             }
             return Err(ApiError::new(502, error));
         }
-        let timing = spans.finish("boot", &record);
+        let timing = spans.finish(op, &record);
         vm.timing(&timing);
-        vm.audit(&record, "vm_created", json!({
+        let mut details = json!({
             "task": record.task, "agent": record.agent, "template": record.template,
             "ip": record.ip, "mac": record.mac, "tap": record.tap, "duration_ms": timing.total_ms,
-        }));
+        });
+        if let Some(snapshot) = &record.snapshot {
+            details["snapshot"] = json!(snapshot);
+        }
+        vm.audit(&record, success, details);
         Ok(VmOperation {
             vm: record,
             timing,
@@ -546,72 +574,20 @@ impl Daemon {
                     .context("pack the Stage 1 guest agent with scripts/build-initramfs.sh")?,
                 task_sha256s: manifests
                     .as_ref()
-                    .map(|(task, _)| {
-                        task.layers
-                            .iter()
-                            .map(|layer| layer.sha256.clone())
-                            .collect()
-                    })
+                    .map(|(task, _)| task_digests(task))
                     .unwrap_or_default(),
                 agent_sha256: manifests.as_ref().map(|(_, agent)| agent.sha256.clone()),
                 snapshot_sha256: None,
             })
         })?;
         *record = vm.save(record.clone())?;
-        let mut disks = Vec::new();
-        let mut task_serials = Vec::new();
-        if let Some((task, agent)) = &manifests {
-            for (index, layer) in task.layers.iter().enumerate() {
-                let serial = format!("task-{index}");
-                task_serials.push(serial.clone());
-                disks.push(Disk {
-                    path: layer.path.clone(),
-                    readonly: true,
-                    serial,
-                });
-            }
-            disks.push(Disk {
-                path: agent.path.clone(),
-                readonly: true,
-                serial: "agent".into(),
-            });
-            let rw = vm.dir.join("rw.ext4");
-            spans.measure("prepare_rw_disk", || {
-                storage::clone_rw_disk(&assets.join("template-rw.ext4"), &rw)
-            })?;
-            disks.push(Disk {
-                path: rw,
-                readonly: false,
-                serial: "rw-scratch".into(),
-            });
-            spans.measure("allocate_network", || -> Result<()> {
-                net::check_bridge()?;
-                let tap = net::tap_name(&record.id);
-                let ip = self.net.lock().unwrap().allocate(&tap)?;
-                record.tap = Some(tap.clone());
-                record.ip = Some(ip);
-                record.mac = Some(net::mac_for(ip));
-                *record = vm.save(record.clone())?;
-                net::create_tap(&tap)?;
-                *tap_created = true;
-                net::attach_tap(&tap)
-            })?;
-            vm.audit(
-                record,
-                "vm_network_attached",
-                json!({ "ip": record.ip, "mac": record.mac, "tap": record.tap }),
-            );
-        }
-        let ch = vm.ch();
-        let child = spans.measure("vmm_spawn", || process::spawn(&self.ch_bin, &vm.dir))?;
-        record.pid = Some(child.id());
-        *vm.child.lock().unwrap() = Some(child);
-        *record = vm.save(record.clone())?;
-        let network = record
-            .tap
-            .as_deref()
-            .zip(record.mac.as_deref())
-            .map(|(tap, mac)| ch::Network { tap, mac });
+        let (disks, task_serials) = if let Some((task, agent)) = &manifests {
+            self.prepare_sandbox(vm, record, task, agent, spans, tap_created)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let ch = self.spawn_vmm(vm, record, spans)?;
         let vsock_path = vm.dir.join("vsock.sock");
         let serial = vm.dir.join("serial.log");
         let config = ch::VmConfig {
@@ -622,57 +598,92 @@ impl Daemon {
             vcpus: record.vcpus,
             memory_bytes,
             disks,
-            network,
+            network: vm_network(record),
         };
-        spans.measure("ch_api_ready", || {
-            ch.wait_for_api(|| process::check_child(&vm.child))
-        })?;
         spans.measure("ch_vm_create", || ch.vm_create(&config))?;
         spans.measure("ch_vm_boot", || ch.vm_boot())?;
-        vm.audit(
-            record,
-            "vm_disks_attached",
-            json!({ "serials": config.disks.iter().map(|disk| &disk.serial).collect::<Vec<_>>() }),
-        );
+        audit_disks(vm, record, &config.disks);
 
-        let guest = vm.guest();
-        let ready = spans.measure("vsock_connect", || {
-            guest.wait_ready(Duration::from_secs(30))
-        })?;
-        spans.guest_spans(ready.into_result()?.0);
+        let guest = wait_for_guest(vm, spans)?;
         if let Some((task, agent)) = manifests {
-            let mut env = task.env;
-            env.extend(agent.env);
-            let request = GuestRequest::MountSandbox {
-                task_serials,
-                agent_serial: "agent".into(),
-                agent_bin_dir: agent.bin_dir,
-                rw_serial: "rw-scratch".into(),
-                default_env: env,
-                default_workdir: task.workdir,
-            };
-            let response = spans.measure("guest_mount_sandbox", || {
-                guest.call(&request, VM_RPC_TIMEOUT)
-            })?;
-            spans.guest_spans(response.into_result()?.0);
-            let request = GuestRequest::ConfigureNet {
-                ip_cidr: format!("{}/16", record.ip.context("VM has no IP")?),
-                gateway: net::GATEWAY.into(),
-                dns: vec!["1.1.1.1".into(), "8.8.8.8".into()],
-                mac: record.mac.clone(),
-            };
-            let response = spans.measure("guest_configure_net", || {
-                guest.call(&request, VM_RPC_TIMEOUT)
-            })?;
-            spans.guest_spans(response.into_result()?.0);
+            configure_sandbox(&guest, record, task_serials, task, agent, spans)?;
         }
-
-        record.state = VmState::Running;
-        *record = vm.save(record.clone())?;
         Ok(())
     }
 
-    fn rollback_boot(
+    fn prepare_sandbox(
+        &self,
+        vm: &Vm,
+        record: &mut VmRecord,
+        task: &TaskManifest,
+        agent: &AgentManifest,
+        spans: &mut SpanRecorder,
+        tap_created: &mut bool,
+    ) -> Result<(Vec<Disk>, Vec<String>)> {
+        let mut disks = Vec::new();
+        let mut task_serials = Vec::new();
+        for (index, layer) in task.layers.iter().enumerate() {
+            let serial = format!("task-{index}");
+            task_serials.push(serial.clone());
+            disks.push(Disk {
+                path: layer.path.clone(),
+                readonly: true,
+                serial,
+            });
+        }
+        disks.push(Disk {
+            path: agent.path.clone(),
+            readonly: true,
+            serial: "agent".into(),
+        });
+        let rw = vm.dir.join("rw.ext4");
+        spans.measure("prepare_rw_disk", || {
+            storage::clone_rw_disk(&self.data.join("assets/template-rw.ext4"), &rw)
+        })?;
+        disks.push(Disk {
+            path: rw,
+            readonly: false,
+            serial: "rw-scratch".into(),
+        });
+
+        spans.measure("allocate_network", || -> Result<()> {
+            net::check_bridge()?;
+            let tap = net::tap_name(&record.id);
+            let ip = self.net.lock().unwrap().allocate(&tap)?;
+            record.tap = Some(tap.clone());
+            record.ip = Some(ip);
+            record.mac = Some(net::mac_for(ip));
+            *record = vm.save(record.clone())?;
+            net::create_tap(&tap)?;
+            *tap_created = true;
+            net::attach_tap(&tap)
+        })?;
+        vm.audit(
+            record,
+            "vm_network_attached",
+            json!({ "ip": record.ip, "mac": record.mac, "tap": record.tap }),
+        );
+        Ok((disks, task_serials))
+    }
+
+    fn spawn_vmm(
+        &self,
+        vm: &Vm,
+        record: &mut VmRecord,
+        spans: &mut SpanRecorder,
+    ) -> Result<ch::Client> {
+        let child = spans.measure("vmm_spawn", || process::spawn(&self.ch_bin, &vm.dir))?;
+        record.pid = Some(child.id());
+        *vm.child.lock().unwrap() = Some(child);
+        *record = vm.save(record.clone())?;
+        let ch = vm.ch();
+        spans.measure("ch_api_ready", || {
+            ch.wait_for_api(|| process::check_child(&vm.child))
+        })?;
+        Ok(ch)
+    }
+
+    fn rollback_launch(
         &self,
         vm: &Vm,
         record: &mut VmRecord,
@@ -699,7 +710,14 @@ impl Daemon {
             warnings.push(format!("clean up sockets: {error:#}"));
         }
         if let Err(error) = remove_file(&vm.dir.join("rw.ext4")) {
-            warnings.push(format!("remove failed boot's writable disk: {error:#}"));
+            warnings.push(format!("remove failed launch's writable disk: {error:#}"));
+        }
+        if record.snapshot.is_some()
+            && let Err(error) = remove_restore_dir(&vm.dir)
+        {
+            warnings.push(format!(
+                "remove failed launch's restore directory: {error:#}"
+            ));
         }
     }
 
@@ -947,6 +965,117 @@ impl Daemon {
             timing,
             warnings,
         })
+    }
+}
+
+fn starting_record(id: Option<String>, vcpus: u8, mem_mib: u64) -> VmRecord {
+    let now = timestamp_ms();
+    VmRecord {
+        id: id.unwrap_or_else(|| format!("vm-{}", storage::new_id())),
+        state: VmState::Starting,
+        template: false,
+        snapshot: None,
+        task: None,
+        agent: None,
+        vcpus,
+        mem_mib,
+        pid: None,
+        ip: None,
+        mac: None,
+        tap: None,
+        created_at: now,
+        updated_at: now,
+        digests: ArtifactDigests::default(),
+        error: None,
+    }
+}
+
+fn task_digests(task: &TaskManifest) -> Vec<String> {
+    task.layers
+        .iter()
+        .map(|layer| layer.sha256.clone())
+        .collect()
+}
+
+fn vm_network(record: &VmRecord) -> Option<ch::Network<'_>> {
+    record
+        .tap
+        .as_deref()
+        .zip(record.mac.as_deref())
+        .map(|(tap, mac)| ch::Network { tap, mac })
+}
+
+fn audit_disks(vm: &Vm, record: &VmRecord, disks: &[Disk]) {
+    vm.audit(
+        record,
+        "vm_disks_attached",
+        json!({ "serials": disks.iter().map(|disk| &disk.serial).collect::<Vec<_>>() }),
+    );
+}
+
+fn wait_for_guest(vm: &Vm, spans: &mut SpanRecorder) -> Result<vsock::Client> {
+    let guest = vm.guest();
+    let ready = spans.measure("vsock_connect", || {
+        guest.wait_ready(Duration::from_secs(30))
+    })?;
+    spans.guest_spans(ready.into_result()?.0);
+    Ok(guest)
+}
+
+fn guest_rpc(
+    guest: &vsock::Client,
+    spans: &mut SpanRecorder,
+    name: &str,
+    request: &GuestRequest,
+) -> Result<()> {
+    let (guest_spans, _) =
+        spans.measure(name, || guest.call(request, VM_RPC_TIMEOUT)?.into_result())?;
+    spans.guest_spans(guest_spans);
+    Ok(())
+}
+
+fn configure_sandbox(
+    guest: &vsock::Client,
+    record: &VmRecord,
+    task_serials: Vec<String>,
+    task: TaskManifest,
+    agent: AgentManifest,
+    spans: &mut SpanRecorder,
+) -> Result<()> {
+    let mut env = task.env;
+    env.extend(agent.env);
+    guest_rpc(
+        guest,
+        spans,
+        "guest_mount_sandbox",
+        &GuestRequest::MountSandbox {
+            task_serials,
+            agent_serial: "agent".into(),
+            agent_bin_dir: agent.bin_dir,
+            rw_serial: "rw-scratch".into(),
+            default_env: env,
+            default_workdir: task.workdir,
+        },
+    )?;
+    guest_rpc(
+        guest,
+        spans,
+        "guest_configure_net",
+        &GuestRequest::ConfigureNet {
+            ip_cidr: format!("{}/16", record.ip.context("VM has no IP")?),
+            gateway: net::GATEWAY.into(),
+            dns: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            mac: record.mac.clone(),
+        },
+    )
+}
+
+fn remove_restore_dir(vm_dir: &Path) -> Result<()> {
+    let dir = vm_dir.join("restore");
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", dir.display())),
     }
 }
 

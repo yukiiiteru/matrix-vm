@@ -87,6 +87,13 @@ pub struct SnapshotRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct SnapshotOperation {
+    pub snapshot: SnapshotMeta,
+    pub vm: VmRecord,
+    pub timing: OperationTiming,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct RestoreRequest {
     pub id: Option<String>,
     pub snapshot: String,

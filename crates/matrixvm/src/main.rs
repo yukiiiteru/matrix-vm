@@ -11,7 +11,8 @@ use matrix_core::{
     model::{
         AgentManifest, BootRequest, CreateAgent, CreateTask, DEFAULT_AGENT_BIN, DEFAULT_SOCKET,
         DEFAULT_WORKDIR, ExecOperation, ExecRequest, Images, MAX_EXEC_TIMEOUT, OperationTiming,
-        TaskManifest, TimingSpan, VmOperation, VmRecord, VmStatus, default_mem_mib, default_vcpus,
+        RestoreRequest, SnapshotOperation, SnapshotRequest, TaskManifest, TimingSpan, VmOperation,
+        VmRecord, VmStatus, default_mem_mib, default_vcpus,
     },
     storage::validate_name,
 };
@@ -64,6 +65,21 @@ enum Command {
     },
     Resume {
         id: String,
+    },
+    Snapshot {
+        id: String,
+        #[arg(long)]
+        name: String,
+    },
+    Restore {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        name: Option<String>,
     },
     Shutdown {
         id: String,
@@ -160,6 +176,35 @@ fn main() -> Result<ExitCode> {
         }
         Command::Pause { id } => client.vm_action(&id, "pause")?,
         Command::Resume { id } => client.vm_action(&id, "resume")?,
+        Command::Snapshot { id, name } => {
+            validate_name(&id)?;
+            validate_name(&name)?;
+            let request = SnapshotRequest { name };
+            let response: SnapshotOperation =
+                client.post(&format!("/v1/vms/{id}/snapshot"), &request)?;
+            if client.json {
+                print_json(&response)?;
+            } else {
+                println!("Created snapshot {}", response.snapshot.name);
+                print_vms(std::slice::from_ref(&response.vm));
+                println!("\n{}", timing_table(&response.timing));
+            }
+        }
+        Command::Restore {
+            snapshot,
+            task,
+            agent,
+            name,
+        } => {
+            let request = RestoreRequest {
+                id: name,
+                snapshot,
+                task,
+                agent,
+            };
+            let response: VmOperation = client.post("/v1/vms/restore", &request)?;
+            client.vm_operation(&response)?;
+        }
         Command::Shutdown { id } => client.vm_action(&id, "shutdown")?,
         Command::List => {
             let vms: Vec<VmRecord> = client.get("/v1/vms")?;
