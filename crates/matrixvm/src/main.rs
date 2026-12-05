@@ -59,6 +59,12 @@ enum Command {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
     Shutdown {
         id: String,
     },
@@ -152,12 +158,9 @@ fn main() -> Result<ExitCode> {
             }
             return Ok(ExitCode::from(response.result.exit_code.clamp(0, 255) as u8));
         }
-        Command::Shutdown { id } => {
-            validate_name(&id)?;
-            let response: VmOperation =
-                client.post(&format!("/v1/vms/{id}/shutdown"), &serde_json::json!({}))?;
-            client.vm_operation(&response)?;
-        }
+        Command::Pause { id } => client.vm_action(&id, "pause")?,
+        Command::Resume { id } => client.vm_action(&id, "resume")?,
+        Command::Shutdown { id } => client.vm_action(&id, "shutdown")?,
         Command::List => {
             let vms: Vec<VmRecord> = client.get("/v1/vms")?;
             if client.json {
@@ -203,6 +206,13 @@ impl Client<'_> {
     fn call<T: DeserializeOwned>(&self, method: &str, target: &str, body: &[u8]) -> Result<T> {
         let timeout = Duration::from_secs(MAX_EXEC_TIMEOUT + 120);
         http::call(self.socket, method, target, body, timeout)?.json()
+    }
+
+    fn vm_action(&self, id: &str, action: &str) -> Result<()> {
+        validate_name(id)?;
+        let response: VmOperation =
+            self.post(&format!("/v1/vms/{id}/{action}"), &serde_json::json!({}))?;
+        self.vm_operation(&response)
     }
 
     fn image(&self, command: ImageCommand) -> Result<()> {

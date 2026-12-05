@@ -121,8 +121,12 @@ impl Client {
         Ok(())
     }
 
-    /// Wake an already-paused guest so it can flush its filesystems during shutdown.
-    pub fn resume_for_shutdown(&self) -> Result<()> {
+    pub fn vm_pause(&self) -> Result<()> {
+        self.call("PUT", "vm.pause", &[])?;
+        Ok(())
+    }
+
+    pub fn vm_resume(&self) -> Result<()> {
         self.call("PUT", "vm.resume", &[])?;
         Ok(())
     }

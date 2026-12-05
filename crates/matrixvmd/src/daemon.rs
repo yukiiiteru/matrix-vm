@@ -106,6 +106,16 @@ impl Vm {
         Ok(record)
     }
 
+    fn persist_vmm_state(&self, state: VmState) -> Result<VmRecord> {
+        // Cloud Hypervisor has already transitioned. Keep the in-memory state accurate
+        // even if the disk write fails.
+        let mut record = self.record.lock().unwrap();
+        record.state = state;
+        record.updated_at = timestamp_ms();
+        storage::write_json(&self.dir.join("vm.json"), &*record)?;
+        Ok(record.clone())
+    }
+
     fn audit(&self, record: &VmRecord, event: &str, details: Value) {
         if let Err(error) = self.journal.audit(&AuditEvent {
             timestamp_ms: timestamp_ms(),
@@ -358,6 +368,12 @@ impl Daemon {
             }
             ("POST", ["", "v1", "vms", "boot"]) => {
                 Response::from_json(201, &self.boot(body(&request)?)?)?
+            }
+            ("POST", ["", "v1", "vms", id, "pause"]) => {
+                Response::from_json(200, &self.pause(self.vm(id)?.as_ref())?)?
+            }
+            ("POST", ["", "v1", "vms", id, "resume"]) => {
+                Response::from_json(200, &self.resume(self.vm(id)?.as_ref())?)?
             }
             ("POST", ["", "v1", "vms", id, "shutdown"]) => {
                 Response::from_json(200, &self.shutdown(self.vm(id)?.as_ref())?)?
@@ -709,7 +725,12 @@ impl Daemon {
             ));
         }
         if record.state != VmState::Running {
-            return Err(ApiError::message(409, "VM is not running"));
+            let message = if record.state == VmState::Paused {
+                "VM is paused"
+            } else {
+                "VM is not running"
+            };
+            return Err(ApiError::message(409, message));
         }
         if request.cmd.first().is_none_or(String::is_empty)
             || request.cmd.iter().any(|arg| arg.contains('\0'))
@@ -762,6 +783,64 @@ impl Daemon {
         Ok(ExecOperation { result, timing })
     }
 
+    fn pause(&self, vm: &Vm) -> ApiResult<VmOperation> {
+        let mut spans = SpanRecorder::new();
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        spans.measure("validate_state", || {
+            require_state(&vm.record(), VmState::Running, "pause")
+        })?;
+        let _drained = spans.measure("drain_exec", || vm.exec_gate.write().unwrap());
+        spans
+            .measure("ch_vm_pause", || vm.ch().vm_pause())
+            .map_err(|error| ApiError::new(502, error))?;
+        let record = spans.measure("persist_state", || vm.persist_vmm_state(VmState::Paused))?;
+        let timing = spans.finish("pause", &record);
+        vm.timing(&timing);
+        vm.audit(
+            &record,
+            "vm_paused",
+            json!({ "duration_ms": timing.total_ms }),
+        );
+        Ok(VmOperation {
+            vm: record,
+            timing,
+            warnings: vec![],
+        })
+    }
+
+    fn resume(&self, vm: &Vm) -> ApiResult<VmOperation> {
+        let mut spans = SpanRecorder::new();
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        spans.measure("validate_state", || {
+            require_state(&vm.record(), VmState::Paused, "resume")
+        })?;
+        spans
+            .measure("ch_vm_resume", || vm.ch().vm_resume())
+            .map_err(|error| ApiError::new(502, error))?;
+        let record = spans.measure("persist_state", || vm.persist_vmm_state(VmState::Running))?;
+        let ping = spans.measure("vsock_ping_verify", || {
+            vm.guest().wait_ready(Duration::from_secs(5))?.into_result()
+        });
+        let timing = spans.finish("resume", &record);
+        vm.timing(&timing);
+        vm.audit(
+            &record,
+            "vm_resumed",
+            json!({
+                "duration_ms": timing.total_ms,
+                "guest_verified": ping.is_ok(),
+                "guest_error": ping.as_ref().err().map(|error| format!("{error:#}")),
+            }),
+        );
+        ping.context("VM resumed but guest Ping verification failed")
+            .map_err(|error| ApiError::new(502, error))?;
+        Ok(VmOperation {
+            vm: record,
+            timing,
+            warnings: vec![],
+        })
+    }
+
     fn shutdown(&self, vm: &Vm) -> ApiResult<VmOperation> {
         let mut spans = SpanRecorder::new();
         let _lifecycle = vm.lifecycle.lock().unwrap();
@@ -782,33 +861,32 @@ impl Daemon {
         let _drained = spans.measure("drain_exec", || vm.exec_gate.write().unwrap());
         let mut warnings = Vec::new();
         let ch = vm.ch();
-        let guest_running = match previous {
-            VmState::Running => true,
-            VmState::Paused => {
-                match spans.measure("ch_resume_for_shutdown", || ch.resume_for_shutdown()) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        warnings.push(format!(
-                            "could not resume guest to confirm filesystem sync: {error:#}"
-                        ));
-                        false
-                    }
-                }
+        let guest_shutdown = (|| -> Result<()> {
+            if previous == VmState::Paused {
+                spans
+                    .measure("ch_resume_for_shutdown", || ch.vm_resume())
+                    .context("could not resume guest for shutdown")?;
             }
-            _ => false,
-        };
-        if guest_running {
-            let result = spans.measure("guest_shutdown_sync", || {
-                vm.guest()
-                    .call(&GuestRequest::Shutdown, VM_RPC_TIMEOUT)?
-                    .into_result()
-            });
-            match result {
-                Ok((guest_spans, _)) => spans.guest_spans(guest_spans),
-                Err(error) => {
-                    warnings.push(format!("guest did not confirm filesystem sync: {error:#}"))
-                }
+            if matches!(previous, VmState::Running | VmState::Paused) {
+                let (guest_spans, _) = spans
+                    .measure("guest_shutdown_sync", || {
+                        vm.guest()
+                            .call(&GuestRequest::Shutdown, VM_RPC_TIMEOUT)?
+                            .into_result()
+                    })
+                    .context("guest did not confirm filesystem sync")?;
+                spans.guest_spans(guest_spans);
             }
+            Ok(())
+        })();
+        if let Err(error) = guest_shutdown {
+            let warning = format!("unflushed forced stop: {error:#}");
+            vm.audit(
+                &record,
+                "vm_shutdown_unflushed",
+                json!({ "warning": warning }),
+            );
+            warnings.push(warning);
         }
 
         if record.pid.is_some() {
@@ -868,6 +946,20 @@ impl Daemon {
             warnings,
         })
     }
+}
+
+fn require_state(record: &VmRecord, expected: VmState, operation: &str) -> ApiResult<()> {
+    if record.state != expected {
+        return Err(ApiError::new(
+            409,
+            anyhow::anyhow!(
+                "cannot {operation} VM {} in {:?} state; expected {expected:?}",
+                record.id,
+                record.state
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn clear_sockets(dir: &Path) -> Result<()> {
