@@ -16,6 +16,15 @@ pub struct Disk {
     pub serial: String,
 }
 
+impl Disk {
+    fn payload(&self) -> Value {
+        json!({
+            "path": self.path, "readonly": self.readonly, "direct": false,
+            "serial": self.serial, "image_type": "Raw",
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub struct Network<'a> {
     pub tap: &'a str,
@@ -35,16 +44,7 @@ pub struct VmConfig<'a> {
 
 impl VmConfig<'_> {
     pub fn payload(&self) -> Value {
-        let disks: Vec<_> = self
-            .disks
-            .iter()
-            .map(|disk| {
-                json!({
-                    "path": disk.path, "readonly": disk.readonly, "direct": false,
-                    "serial": disk.serial, "image_type": "Raw",
-                })
-            })
-            .collect();
+        let disks: Vec<_> = self.disks.iter().map(Disk::payload).collect();
         let net: Vec<_> = self.network.iter().collect();
         json!({
             "payload": { "kernel": self.kernel, "initramfs": self.initramfs,
@@ -89,12 +89,22 @@ impl Client {
     }
 
     fn call(&self, method: &str, endpoint: &str, body: &[u8]) -> Result<Vec<u8>> {
+        self.call_with_timeout(method, endpoint, body, Duration::from_secs(5))
+    }
+
+    fn call_with_timeout(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
         let response = http::call(
             &self.socket,
             method,
             &format!("/api/v1/{endpoint}"),
             body,
-            Duration::from_secs(5),
+            timeout,
         )
         .with_context(|| format!("Cloud Hypervisor {endpoint}"))?;
         ensure!(
@@ -131,6 +141,42 @@ impl Client {
         Ok(())
     }
 
+    pub fn vm_snapshot(&self, dest_dir: &Path) -> Result<()> {
+        let body = json!({ "destination_url": file_url(dest_dir)? });
+        self.call_with_timeout(
+            "PUT",
+            "vm.snapshot",
+            &serde_json::to_vec(&body)?,
+            Duration::from_secs(120),
+        )?;
+        Ok(())
+    }
+
+    pub fn vm_restore(&self, staged_dir: &Path) -> Result<()> {
+        let body = json!({
+            "source_url": file_url(staged_dir)?,
+            "memory_restore_mode": "CopyOnWrite",
+            "prefault": false,
+        });
+        self.call_with_timeout(
+            "PUT",
+            "vm.restore",
+            &serde_json::to_vec(&body)?,
+            Duration::from_secs(120),
+        )?;
+        Ok(())
+    }
+
+    pub fn vm_add_disk(&self, disk: &Disk) -> Result<()> {
+        self.call("PUT", "vm.add-disk", &serde_json::to_vec(&disk.payload())?)?;
+        Ok(())
+    }
+
+    pub fn vm_add_net(&self, net: &Network<'_>) -> Result<()> {
+        self.call("PUT", "vm.add-net", &serde_json::to_vec(net)?)?;
+        Ok(())
+    }
+
     pub fn vmm_shutdown(&self) -> Result<()> {
         self.call("PUT", "vmm.shutdown", &[])?;
         Ok(())
@@ -143,4 +189,18 @@ impl Client {
             &[],
         )?)?)
     }
+}
+
+fn file_url(path: &Path) -> Result<String> {
+    let absolute;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        absolute = std::env::current_dir()?.join(path);
+        &absolute
+    };
+    let path = path
+        .to_str()
+        .context("Cloud Hypervisor snapshot path must be UTF-8")?;
+    Ok(format!("file://{path}"))
 }

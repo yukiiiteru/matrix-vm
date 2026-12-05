@@ -1,9 +1,11 @@
 mod exec;
+mod hotplug;
 mod mounts;
 mod network;
+mod random;
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io,
     mem::{size_of, zeroed},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -23,6 +25,7 @@ use matrix_core::{
 use serde_json::{Value, json};
 
 use exec::{ExecDefaults, Reaper};
+use hotplug::BlockMounts;
 use mounts::SandboxMounts;
 
 fn main() {
@@ -48,7 +51,6 @@ fn main() {
     }
 }
 
-#[derive(Default)]
 struct State {
     mounts: SandboxMounts,
     defaults: Option<Arc<ExecDefaults>>,
@@ -86,6 +88,25 @@ impl Agent {
                 Vec::new(),
                 json!({ "uptime_ms": milliseconds(self.origin.elapsed()) }),
             )),
+            GuestRequest::DropCaches => {
+                let state = self.state.lock().unwrap();
+                ensure!(!state.stopping, "guest is shutting down");
+                unsafe { libc::sync() };
+                fs::write("/proc/sys/vm/drop_caches", "3").context("drop guest page cache")?;
+                Ok((
+                    vec![guest_span("guest_drop_caches", self.origin, start)],
+                    Value::Null,
+                ))
+            }
+            GuestRequest::ReseedRng { seed_hex } => {
+                let state = self.state.lock().unwrap();
+                ensure!(!state.stopping, "guest is shutting down");
+                random::reseed(&seed_hex)?;
+                Ok((
+                    vec![guest_span("guest_reseed_rng", self.origin, start)],
+                    Value::Null,
+                ))
+            }
             GuestRequest::MountSandbox {
                 task_serials,
                 agent_serial,
@@ -110,7 +131,7 @@ impl Agent {
                         Ok((spans, Value::Null))
                     }
                     Err(error) => {
-                        if let Err(cleanup_error) = state.mounts.unmount() {
+                        if let Err(cleanup_error) = state.mounts.unmount_virtual() {
                             eprintln!("cleanup after mount error: {cleanup_error:#}");
                         }
                         Err(error)
@@ -161,7 +182,7 @@ impl Agent {
                 }
                 let drained = guest_span("guest_shutdown_drain", self.origin, start);
                 let start = Instant::now();
-                let outcome = state.mounts.unmount();
+                let outcome = state.mounts.shutdown();
                 unsafe { libc::sync() };
                 outcome?;
                 Ok((
@@ -194,11 +215,18 @@ fn serve() -> Result<()> {
     let origin = Instant::now();
     let reaper = Reaper::start()?;
     mounts::bootstrap()?;
+    let blocks = BlockMounts::start(origin)?;
     let listener = bind_vsock()?;
     let agent = Arc::new(Agent {
         origin,
         reaper,
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            mounts: SandboxMounts::new(blocks),
+            defaults: None,
+            network_ready: false,
+            stopping: false,
+            active: 0,
+        }),
         idle: Condvar::new(),
     });
     loop {

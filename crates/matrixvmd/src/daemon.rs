@@ -468,6 +468,7 @@ impl Daemon {
             id: id.clone(),
             state: VmState::Starting,
             template: input.template,
+            snapshot: None,
             task: input.task,
             agent: input.agent,
             vcpus: input.vcpus,
@@ -553,6 +554,7 @@ impl Daemon {
                     })
                     .unwrap_or_default(),
                 agent_sha256: manifests.as_ref().map(|(_, agent)| agent.sha256.clone()),
+                snapshot_sha256: None,
             })
         })?;
         *record = vm.save(record.clone())?;

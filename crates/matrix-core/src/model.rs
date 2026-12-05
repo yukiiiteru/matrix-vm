@@ -43,6 +43,8 @@ pub struct VmRecord {
     pub template: bool,
     pub task: Option<String>,
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
     pub vcpus: u8,
     pub mem_mib: u64,
     pub pid: Option<u32>,
@@ -61,6 +63,35 @@ pub struct ArtifactDigests {
     pub initramfs_sha256: String,
     pub task_sha256s: Vec<String>,
     pub agent_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SnapshotMeta {
+    pub name: String,
+    pub snapshot_sha256: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub kernel_sha256: String,
+    pub initramfs_sha256: String,
+    pub is_template: bool,
+    pub created_at: u64,
+}
+
+pub type SnapshotRecord = SnapshotMeta;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SnapshotRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RestoreRequest {
+    pub id: Option<String>,
+    pub snapshot: String,
+    pub task: String,
+    pub agent: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -211,4 +242,33 @@ pub struct AuditEvent<'a> {
     pub state: VmState,
     pub digests: &'a ArtifactDigests,
     pub details: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_provenance_preserves_legacy_vm_records() {
+        let legacy = serde_json::json!({
+            "id": "cold", "state": "Running", "template": false, "task": "task-alpha",
+            "agent": "mock-codex", "vcpus": 1, "mem_mib": 256,
+            "pid": 42, "ip": "172.26.0.2", "mac": null, "tap": null,
+            "created_at": 1, "updated_at": 2, "error": null,
+            "digests": {
+                "kernel_sha256": "kernel", "initramfs_sha256": "initramfs",
+                "task_sha256s": ["task"], "agent_sha256": "agent"
+            }
+        });
+        let mut record: VmRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(record.snapshot, None);
+        assert_eq!(record.digests.snapshot_sha256, None);
+        assert_eq!(serde_json::to_value(&record).unwrap(), legacy);
+
+        record.snapshot = Some("base-s0".into());
+        record.digests.snapshot_sha256 = Some("snapshot-digest".into());
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["snapshot"], "base-s0");
+        assert_eq!(value["digests"]["snapshot_sha256"], "snapshot-digest");
+    }
 }

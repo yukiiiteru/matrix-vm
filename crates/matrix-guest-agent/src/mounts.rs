@@ -1,15 +1,17 @@
 use std::{
-    collections::HashMap,
     ffi::CString,
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::symlink},
-    path::{Path, PathBuf},
-    ptr, thread,
+    os::unix::fs::symlink,
+    path::Path,
+    ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use matrix_core::{model::TimingSpan, telemetry::guest_span};
+
+use crate::hotplug::BlockMounts;
 
 pub const SANDBOX: &str = "/mnt/sandbox";
 
@@ -74,12 +76,19 @@ pub fn bootstrap() -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
 pub struct SandboxMounts {
+    blocks: Arc<BlockMounts>,
     paths: Vec<String>,
 }
 
 impl SandboxMounts {
+    pub fn new(blocks: Arc<BlockMounts>) -> Self {
+        Self {
+            blocks,
+            paths: Vec::new(),
+        }
+    }
+
     fn add(
         &mut self,
         source: &str,
@@ -119,39 +128,24 @@ impl SandboxMounts {
             "unexpected agent or writable disk serial"
         );
         let start = Instant::now();
-        let devices = wait_for_devices(
-            task_serials
-                .iter()
-                .map(String::as_str)
-                .chain([agent_serial, rw_serial]),
-        )?;
-        let mut targets = Vec::with_capacity(task_serials.len());
-        for serial in task_serials {
-            let target = format!("/mnt/task/{serial}");
-            fs::create_dir_all(&target)?;
-            self.add(
-                &devices[serial.as_str()],
-                &target,
-                Some("erofs"),
-                libc::MS_RDONLY,
-                None,
-            )?;
-            targets.push(target);
-        }
-        self.add(
-            &devices[agent_serial],
-            "/opt/agent",
-            Some("erofs"),
-            libc::MS_RDONLY,
-            None,
-        )?;
-        self.add(&devices[rw_serial], "/mnt/rw", Some("ext4"), 0, None)?;
-        fs::create_dir_all("/mnt/rw/upper")?;
-        fs::create_dir_all("/mnt/rw/work")?;
+        let serials: Vec<_> = task_serials
+            .iter()
+            .map(String::as_str)
+            .chain([agent_serial, rw_serial])
+            .collect();
+        self.blocks.scan()?;
+        let device_spans = self.blocks.wait(&serials, Duration::from_secs(5))?;
         let mut spans = vec![guest_span("guest_mount_devices", origin, start)];
+        spans.extend(device_spans);
 
         let start = Instant::now();
-        targets.reverse();
+        fs::create_dir_all("/mnt/rw/upper")?;
+        fs::create_dir_all("/mnt/rw/work")?;
+        let targets: Vec<_> = task_serials
+            .iter()
+            .rev()
+            .map(|serial| format!("/mnt/task/{serial}"))
+            .collect();
         let options = format!(
             "lowerdir={},upperdir=/mnt/rw/upper,workdir=/mnt/rw/work",
             targets.join(":")
@@ -217,19 +211,24 @@ impl SandboxMounts {
         Ok(spans)
     }
 
-    pub fn unmount(&mut self) -> Result<()> {
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.blocks.stop();
+        let virtual_mounts = self.unmount_virtual();
+        let block_mounts = self.blocks.unmount();
+        virtual_mounts.and(block_mounts)
+    }
+
+    pub fn unmount_virtual(&mut self) -> Result<()> {
         // Reverse mount order keeps devpts ahead of /dev and overlay ahead of its backing disks.
         let mut first_error = None;
         self.paths.reverse();
         self.paths.retain(|path| {
-            let cpath = CString::new(path.as_bytes()).expect("mount paths contain no NUL");
-            if unsafe { libc::umount2(cpath.as_ptr(), 0) } == 0 {
-                return false;
+            if let Err(error) = unmount_path(path) {
+                first_error.get_or_insert(error);
+                true
+            } else {
+                false
             }
-            first_error.get_or_insert_with(|| {
-                anyhow::anyhow!("unmount {path}: {}", io::Error::last_os_error())
-            });
-            true
         });
         self.paths.reverse();
         first_error.map_or(Ok(()), Err)
@@ -245,48 +244,10 @@ pub fn ensure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_devices<'a>(serials: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>> {
-    let serials: Vec<_> = serials.collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut devices = HashMap::new();
-        for entry in fs::read_dir("/sys/block")? {
-            let entry = entry?;
-            if !entry.file_name().as_bytes().starts_with(b"vd") {
-                continue;
-            }
-            let serial = match fs::read_to_string(entry.path().join("serial")) {
-                Ok(serial) => serial,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
-            };
-            let node = PathBuf::from("/dev").join(entry.file_name());
-            if serials.contains(&serial.trim()) && node.exists() {
-                ensure!(
-                    devices
-                        .insert(
-                            serial.trim().to_owned(),
-                            node.to_string_lossy().into_owned()
-                        )
-                        .is_none(),
-                    "duplicate block device serial {}",
-                    serial.trim()
-                );
-            }
-        }
-        let missing: Vec<_> = serials
-            .iter()
-            .filter(|serial| !devices.contains_key(**serial))
-            .copied()
-            .collect();
-        if missing.is_empty() {
-            return Ok(devices);
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "missing block device(s): {}",
-            missing.join(", ")
-        );
-        thread::sleep(Duration::from_millis(20));
+pub fn unmount_path(path: &str) -> Result<()> {
+    let target = CString::new(path.as_bytes())?;
+    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("unmount {path}"));
     }
+    Ok(())
 }

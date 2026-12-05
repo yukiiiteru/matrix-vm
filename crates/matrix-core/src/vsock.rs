@@ -13,6 +13,10 @@ const MAX_FRAME: usize = 8 * 1024 * 1024;
 #[serde(tag = "type")]
 pub enum GuestRequest {
     Ping,
+    DropCaches,
+    ReseedRng {
+        seed_hex: String,
+    },
     MountSandbox {
         task_serials: Vec<String>,
         agent_serial: String,
