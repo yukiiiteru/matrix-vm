@@ -105,7 +105,7 @@ pub fn clone_rw_disk(template: &Path, destination: &Path) -> Result<()> {
         template.display()
     );
     run(Command::new("cp")
-        .args(["--sparse=always", "--reflink=auto", "--"])
+        .args(["--sparse=auto", "--reflink=auto", "--"])
         .arg(template)
         .arg(destination))
 }
