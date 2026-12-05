@@ -1,0 +1,257 @@
+mod exec;
+mod mounts;
+mod network;
+
+use std::{
+    fs::File,
+    io,
+    mem::{size_of, zeroed},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use matrix_core::{
+    model::TimingSpan,
+    telemetry::{guest_span, milliseconds},
+    vsock::{GUEST_PORT, GuestRequest, GuestResponse, read_frame, write_frame},
+};
+use serde_json::{Value, json};
+
+use exec::{ExecDefaults, Reaper};
+use mounts::SandboxMounts;
+
+fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--exec-child")) {
+        let code = match exec::exec_child() {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("exec helper: {error:#}");
+                126
+            }
+        };
+        std::process::exit(code);
+    }
+
+    match catch_unwind(serve) {
+        Ok(Err(error)) => eprintln!("matrix-guest-agent: {error:#}"),
+        Err(_) => eprintln!("matrix-guest-agent: fatal initialization panic"),
+        Ok(Ok(())) => (),
+    }
+    // PID 1 must stay alive even if initialization fails.
+    loop {
+        thread::park();
+    }
+}
+
+#[derive(Default)]
+struct State {
+    mounts: SandboxMounts,
+    defaults: Option<Arc<ExecDefaults>>,
+    network_ready: bool,
+    stopping: bool,
+    active: usize,
+}
+
+struct Agent {
+    origin: Instant,
+    reaper: Reaper,
+    state: Mutex<State>,
+    idle: Condvar,
+}
+
+struct ActiveExec<'a>(&'a Agent);
+
+impl Drop for ActiveExec<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.active -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
+impl Agent {
+    fn handle(&self, request: GuestRequest) -> Result<(Vec<TimingSpan>, Value)> {
+        let start = Instant::now();
+        match request {
+            GuestRequest::Ping => Ok((
+                Vec::new(),
+                json!({ "uptime_ms": milliseconds(self.origin.elapsed()) }),
+            )),
+            GuestRequest::MountSandbox {
+                task_serials,
+                agent_serial,
+                agent_bin_dir,
+                rw_serial,
+                default_env,
+                default_workdir,
+            } => {
+                let mut state = self.state.lock().unwrap();
+                ensure!(!state.stopping, "guest is shutting down");
+                ensure!(state.defaults.is_none(), "sandbox already mounted");
+                match state
+                    .mounts
+                    .compose(&task_serials, &agent_serial, &rw_serial, self.origin)
+                {
+                    Ok(spans) => {
+                        state.defaults = Some(Arc::new(ExecDefaults {
+                            env: default_env,
+                            workdir: default_workdir,
+                            agent_bin_dir,
+                        }));
+                        Ok((spans, Value::Null))
+                    }
+                    Err(error) => {
+                        if let Err(cleanup_error) = state.mounts.unmount() {
+                            eprintln!("cleanup after mount error: {cleanup_error:#}");
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            GuestRequest::ConfigureNet {
+                ip_cidr,
+                gateway,
+                dns,
+                mac,
+            } => {
+                let mut state = self.state.lock().unwrap();
+                ensure!(!state.stopping, "guest is shutting down");
+                ensure!(state.defaults.is_some(), "mount the sandbox first");
+                ensure!(
+                    !state.network_ready,
+                    "sandbox network is already configured"
+                );
+                network::configure(&ip_cidr, &gateway, &dns, mac.as_deref())?;
+                state.network_ready = true;
+                Ok((
+                    vec![guest_span("guest_configure_net", self.origin, start)],
+                    Value::Null,
+                ))
+            }
+            GuestRequest::Exec(request) => {
+                let defaults = {
+                    let mut state = self.state.lock().unwrap();
+                    ensure!(!state.stopping, "guest is shutting down");
+                    ensure!(state.network_ready, "sandbox is not ready");
+                    let defaults = state.defaults.clone().context("sandbox is not mounted")?;
+                    state.active += 1;
+                    defaults
+                };
+                let _active = ActiveExec(self);
+                let result = self.reaper.run(request, &defaults)?;
+                Ok((
+                    vec![guest_span("guest_exec", self.origin, start)],
+                    serde_json::to_value(result)?,
+                ))
+            }
+            GuestRequest::Shutdown => {
+                let mut state = self.state.lock().unwrap();
+                state.stopping = true;
+                while state.active != 0 {
+                    state = self.idle.wait(state).unwrap();
+                }
+                let drained = guest_span("guest_shutdown_drain", self.origin, start);
+                let start = Instant::now();
+                let outcome = state.mounts.unmount();
+                unsafe { libc::sync() };
+                outcome?;
+                Ok((
+                    vec![
+                        drained,
+                        guest_span("guest_shutdown_unmount_sync", self.origin, start),
+                    ],
+                    Value::Null,
+                ))
+            }
+        }
+    }
+
+    fn serve_connection(&self, mut stream: File) -> Result<()> {
+        let request = read_frame(&mut stream)?;
+        let response = match catch_unwind(AssertUnwindSafe(|| self.handle(request))) {
+            Ok(Ok((spans, payload))) => GuestResponse::Ok { spans, payload },
+            Ok(Err(error)) => GuestResponse::Err {
+                message: format!("{error:#}"),
+            },
+            Err(_) => GuestResponse::Err {
+                message: "guest RPC handler panicked".into(),
+            },
+        };
+        write_frame(&mut stream, &response)
+    }
+}
+
+fn serve() -> Result<()> {
+    let origin = Instant::now();
+    let reaper = Reaper::start()?;
+    mounts::bootstrap()?;
+    let listener = bind_vsock()?;
+    let agent = Arc::new(Agent {
+        origin,
+        reaper,
+        state: Mutex::new(State::default()),
+        idle: Condvar::new(),
+    });
+    loop {
+        let fd = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                eprintln!("accept guest vsock: {error}");
+                thread::sleep(Duration::from_millis(50));
+            }
+            continue;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let agent = Arc::clone(&agent);
+        if let Err(error) = thread::Builder::new()
+            .name("guest-rpc".into())
+            .spawn(move || {
+                if let Err(error) = agent.serve_connection(file) {
+                    eprintln!("guest vsock RPC: {error:#}");
+                }
+            })
+        {
+            eprintln!("spawn guest RPC worker: {error}");
+        }
+    }
+}
+
+fn bind_vsock() -> Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("create AF_VSOCK listener");
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_vm = unsafe { zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = GUEST_PORT;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+    let bound = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if bound != 0 || unsafe { libc::listen(fd.as_raw_fd(), 32) } != 0 {
+        return Err(io::Error::last_os_error()).context("listen on guest vsock port 5000");
+    }
+    Ok(fd)
+}
