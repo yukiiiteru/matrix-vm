@@ -398,6 +398,10 @@ impl Daemon {
             ("POST", ["", "v1", "vms", id, "exec"]) => {
                 Response::from_json(200, &self.exec(self.vm(id)?.as_ref(), body(&request)?)?)?
             }
+            ("DELETE", ["", "v1", "vms", id]) => {
+                self.remove(self.vm(id)?.as_ref(), remove_force(query, &request)?)?;
+                Response::from_json(200, &json!({ "id": id, "removed": true }))?
+            }
             ("GET", ["", "v1", "vms"]) => {
                 let vms: Vec<_> = self
                     .vms
@@ -862,9 +866,19 @@ impl Daemon {
     }
 
     fn shutdown(&self, vm: &Vm) -> ApiResult<VmOperation> {
-        let mut spans = SpanRecorder::new();
+        let spans = SpanRecorder::new();
         let _lifecycle = vm.lifecycle.lock().unwrap();
-        let mut record = vm.record();
+        let record = vm.record();
+        self.require_registered(&record.id, vm)?;
+        self.shutdown_locked(vm, record, spans)
+    }
+
+    fn shutdown_locked(
+        &self,
+        vm: &Vm,
+        mut record: VmRecord,
+        mut spans: SpanRecorder,
+    ) -> ApiResult<VmOperation> {
         let previous = record.state;
         if previous == VmState::Stopped {
             let timing = spans.finish("shutdown", &record);
@@ -966,6 +980,85 @@ impl Daemon {
             warnings,
         })
     }
+
+    fn require_registered(&self, id: &str, vm: &Vm) -> ApiResult<()> {
+        let registered = self.vms.read().unwrap();
+        if registered
+            .get(id)
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), vm))
+        {
+            Ok(())
+        } else {
+            Err(ApiError::message(404, "unknown VM"))
+        }
+    }
+
+    fn remove(&self, vm: &Vm, force: bool) -> ApiResult<()> {
+        // Launch and shutdown hold the lifecycle lock while transitioning. Check
+        // before waiting so a request against a transitioning VM can fail promptly.
+        check_removable_state(vm.record().state)?;
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        let record = vm.record();
+        let id = record.id.clone();
+        self.require_registered(&id, vm)?;
+        check_removable_state(record.state)?;
+
+        let active = matches!(record.state, VmState::Running | VmState::Paused);
+        if active && !force {
+            return Err(ApiError::message(
+                409,
+                "VM is active; shut it down first or pass --force",
+            ));
+        }
+        // A failed launch or shutdown can still own resources if cleanup failed.
+        if active || record.pid.is_some() || record.tap.is_some() {
+            self.shutdown_locked(vm, record, SpanRecorder::new())?;
+        }
+
+        fs::remove_dir_all(&vm.dir)
+            .with_context(|| format!("remove VM directory {}", vm.dir.display()))?;
+        let mut registered = self.vms.write().unwrap();
+        // The directory may already have been reserved again by a new launch.
+        if registered
+            .get(&id)
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), vm))
+        {
+            registered.remove(&id);
+        }
+        Ok(())
+    }
+}
+
+fn check_removable_state(state: VmState) -> ApiResult<()> {
+    if matches!(state, VmState::Starting | VmState::Stopping) {
+        return Err(ApiError::message(409, "VM is transitioning"));
+    }
+    Ok(())
+}
+
+fn remove_force(query: &str, request: &Request) -> ApiResult<bool> {
+    #[derive(serde::Deserialize)]
+    struct RemoveOptions {
+        force: Option<bool>,
+    }
+
+    let query_force = match query {
+        "" => None,
+        "force=true" => Some(true),
+        "force=false" => Some(false),
+        _ => return Err(ApiError::message(400, "expected force=true or force=false")),
+    };
+    let body_force = if request.body.is_empty() {
+        None
+    } else {
+        body::<RemoveOptions>(request)?.force
+    };
+    if let (Some(query), Some(body)) = (query_force, body_force)
+        && query != body
+    {
+        return Err(ApiError::message(400, "conflicting force query and body"));
+    }
+    Ok(query_force.or(body_force).unwrap_or(false))
 }
 
 fn starting_record(id: Option<String>, vcpus: u8, mem_mib: u64) -> VmRecord {
@@ -1139,4 +1232,134 @@ fn validate_path(path: &str) -> ApiResult<()> {
 
 fn body<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T> {
     request.json().map_err(|error| ApiError::new(400, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDaemon(Daemon);
+
+    impl TestDaemon {
+        fn new() -> Self {
+            let data = std::env::temp_dir().join(format!("mvm-{}", storage::new_id()));
+            fs::create_dir(&data).unwrap();
+            fs::create_dir(data.join("vms")).unwrap();
+            Self(Daemon {
+                data,
+                ch_bin: PathBuf::new(),
+                vms: RwLock::new(BTreeMap::new()),
+                net: Mutex::new(NetworkPool::default()),
+            })
+        }
+
+        fn vm(&self, id: &str, state: VmState) -> Arc<Vm> {
+            let mut record = starting_record(Some(id.into()), 1, 256);
+            record.state = state;
+            let dir = self.0.data.join("vms").join(id);
+            fs::create_dir(&dir).unwrap();
+            let vm = Arc::new(Vm::new(dir, record.clone()));
+            vm.save(record).unwrap();
+            self.0
+                .vms
+                .write()
+                .unwrap()
+                .insert(id.into(), Arc::clone(&vm));
+            vm
+        }
+
+        fn delete(&self, id: &str, suffix: &str, body: &[u8]) -> Response {
+            self.0.dispatch(Request {
+                method: "DELETE".into(),
+                target: format!("/v1/vms/{id}{suffix}"),
+                body: body.into(),
+            })
+        }
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.data);
+        }
+    }
+
+    #[test]
+    fn remove_rejects_transitions_and_requires_force_for_active_vms() {
+        let daemon = TestDaemon::new();
+        for (id, state) in [("start", VmState::Starting), ("stop", VmState::Stopping)] {
+            let vm = daemon.vm(id, state);
+            let _transition = vm.lifecycle.lock().unwrap();
+            let response = daemon.delete(id, "?force=true", b"");
+            assert_eq!(response.status, 409);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], "VM is transitioning");
+            assert!(vm.dir.exists());
+        }
+
+        for (id, state, query, body) in [
+            ("running", VmState::Running, "?force=true", b"".as_slice()),
+            (
+                "paused",
+                VmState::Paused,
+                "",
+                br#"{"force":true}"#.as_slice(),
+            ),
+        ] {
+            let vm = daemon.vm(id, state);
+            let response = daemon.delete(id, "", b"");
+            assert_eq!(response.status, 409);
+            let error: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(
+                error["error"],
+                "VM is active; shut it down first or pass --force"
+            );
+            assert_eq!(
+                daemon
+                    .delete(id, "?force=false", br#"{"force":true}"#)
+                    .status,
+                400
+            );
+            assert_eq!(daemon.delete(id, "?force=yes", b"").status, 400);
+            assert_eq!(vm.record().state, state);
+            assert_eq!(
+                daemon.delete(id, query, body).json::<Value>().unwrap(),
+                json!({
+                    "id": id, "removed": true,
+                })
+            );
+            assert_eq!(vm.record().state, VmState::Stopped);
+            assert!(!vm.dir.exists());
+            assert_eq!(daemon.delete(id, "", b"").status, 404);
+        }
+    }
+
+    #[test]
+    fn boot_and_restore_can_reuse_an_id_without_stale_requests_touching_it() {
+        let daemon = TestDaemon::new();
+        for (id, launch) in [("boot", Launch::Boot), ("restore", Launch::Restore)] {
+            let old = daemon.vm(id, VmState::Failed);
+            fs::write(old.dir.join("rw.ext4"), b"old data").unwrap();
+            assert_eq!(daemon.delete(id, "", b"").status, 200);
+            assert!(!old.dir.exists());
+
+            let launched = daemon.0.launch(
+                starting_record(Some(id.into()), 1, 256),
+                launch,
+                SpanRecorder::new(),
+                |vm, record, _, _| {
+                    let saved: VmRecord = storage::read_json(&vm.dir.join("vm.json"))?;
+                    assert_eq!(saved.state, VmState::Starting);
+                    assert_eq!(saved.id, record.id);
+                    assert!(!vm.dir.join("rw.ext4").exists());
+                    fs::write(vm.dir.join("rw.ext4"), b"new data")?;
+                    Ok(())
+                },
+            );
+            assert!(matches!(launched, Ok(operation) if operation.vm.state == VmState::Running));
+            assert!(matches!(daemon.0.remove(&old, true), Err(error) if error.status == 404));
+            assert!(matches!(daemon.0.shutdown(&old), Err(error) if error.status == 404));
+            assert_eq!(fs::read(old.dir.join("rw.ext4")).unwrap(), b"new data");
+            assert!(matches!(daemon.0.vm(id), Ok(vm) if vm.record().state == VmState::Running));
+        }
+    }
 }

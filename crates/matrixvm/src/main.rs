@@ -87,6 +87,14 @@ enum Command {
     Shutdown {
         id: String,
     },
+    /// Delete a VM and its local data, including its writable disk.
+    #[command(visible_alias = "rm")]
+    Remove {
+        id: String,
+        /// Shut down an active VM before removing it.
+        #[arg(long)]
+        force: bool,
+    },
     List,
     Status {
         id: String,
@@ -210,6 +218,18 @@ fn main() -> Result<ExitCode> {
         }
         Command::Bench(args) => return bench::run(&client, args),
         Command::Shutdown { id } => client.vm_action(&id, "shutdown")?,
+        Command::Remove { id, force } => {
+            validate_name(&id)?;
+            let query = if force { "?force=true" } else { "" };
+            let response: serde_json::Value = client
+                .request("DELETE", &format!("/v1/vms/{id}{query}"), &[])?
+                .json()?;
+            if client.json {
+                print_json(&response)?;
+            } else {
+                println!("Removed VM {id}");
+            }
+        }
         Command::List => {
             let vms: Vec<VmRecord> = client.get("/v1/vms")?;
             if client.json {
