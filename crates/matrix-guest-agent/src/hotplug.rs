@@ -91,11 +91,27 @@ impl BlockMounts {
         self.mount_once(serial, || {
             let start = Instant::now();
             fs::create_dir_all(&path)?;
-            mount(Some(&device), &path, Some(filesystem), flags, None)?;
-            Ok(MountedDisk {
-                path,
-                span: guest_span(&format!("guest_mount_{serial}"), self.origin, start),
-            })
+            // devtmpfs can expose /dev/vdX microseconds before the block device is openable (ENXIO/ENOENT).
+            for attempt in 0..10 {
+                match mount(Some(&device), &path, Some(filesystem), flags, None) {
+                    Ok(()) => {
+                        return Ok(MountedDisk {
+                            path,
+                            span: guest_span(&format!("guest_mount_{serial}"), self.origin, start),
+                        });
+                    }
+                    Err(error)
+                        if attempt < 9
+                            && error.downcast_ref::<io::Error>().is_some_and(|err| {
+                                matches!(err.raw_os_error(), Some(libc::ENXIO | libc::ENOENT))
+                            }) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            unreachable!()
         });
         Ok(())
     }
