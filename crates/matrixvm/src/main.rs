@@ -1,3 +1,5 @@
+mod bench;
+
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -81,6 +83,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    Bench(bench::Args),
     Shutdown {
         id: String,
     },
@@ -205,6 +208,7 @@ fn main() -> Result<ExitCode> {
             let response: VmOperation = client.post("/v1/vms/restore", &request)?;
             client.vm_operation(&response)?;
         }
+        Command::Bench(args) => return bench::run(&client, args),
         Command::Shutdown { id } => client.vm_action(&id, "shutdown")?,
         Command::List => {
             let vms: Vec<VmRecord> = client.get("/v1/vms")?;
@@ -241,16 +245,20 @@ struct Client<'a> {
 
 impl Client<'_> {
     fn get<T: DeserializeOwned>(&self, target: &str) -> Result<T> {
-        self.call("GET", target, &[])
+        self.request("GET", target, &[])?.json()
     }
 
     fn post<T: DeserializeOwned>(&self, target: &str, body: &impl Serialize) -> Result<T> {
-        self.call("POST", target, &serde_json::to_vec(body)?)
+        self.post_response(target, body)?.json()
     }
 
-    fn call<T: DeserializeOwned>(&self, method: &str, target: &str, body: &[u8]) -> Result<T> {
+    fn post_response(&self, target: &str, body: &impl Serialize) -> Result<http::Response> {
+        self.request("POST", target, &serde_json::to_vec(body)?)
+    }
+
+    fn request(&self, method: &str, target: &str, body: &[u8]) -> Result<http::Response> {
         let timeout = Duration::from_secs(MAX_EXEC_TIMEOUT + 120);
-        http::call(self.socket, method, target, body, timeout)?.json()
+        http::call(self.socket, method, target, body, timeout)
     }
 
     fn vm_action(&self, id: &str, action: &str) -> Result<()> {
