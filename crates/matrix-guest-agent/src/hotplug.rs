@@ -2,8 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, hash_map::Entry},
     fs, io,
-    mem::{size_of, zeroed},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::OwnedFd,
     path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -12,6 +11,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use matrix_core::{model::TimingSpan, telemetry::guest_span};
+use nix::mount::MsFlags;
+use rustix::{
+    io::Errno,
+    net::{
+        AddressFamily, RecvFlags, SocketFlags, SocketType, bind,
+        netlink::{KOBJECT_UEVENT, SocketAddrNetlink},
+        recvfrom, socket_with,
+    },
+};
 
 use crate::mounts::{mount, unmount_path};
 
@@ -74,13 +82,13 @@ impl BlockMounts {
         };
         let serial = serial.trim();
         let (path, filesystem, flags) = match serial {
-            "agent" => ("/opt/agent".into(), "erofs", libc::MS_RDONLY),
-            "rw-scratch" => ("/mnt/rw".into(), "ext4", 0),
+            "agent" => ("/opt/agent".into(), "erofs", MsFlags::MS_RDONLY),
+            "rw-scratch" => ("/mnt/rw".into(), "ext4", MsFlags::empty()),
             task if task.strip_prefix("task-").is_some_and(|index| {
                 !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
             }) =>
             {
-                (format!("/mnt/task/{task}"), "erofs", libc::MS_RDONLY)
+                (format!("/mnt/task/{task}"), "erofs", MsFlags::MS_RDONLY)
             }
             _ => return Ok(()),
         };
@@ -211,40 +219,32 @@ impl BlockMounts {
     fn watch(&self, socket: OwnedFd) {
         let mut buffer = [0; 8192];
         loop {
-            let mut sender: libc::sockaddr_nl = unsafe { zeroed() };
-            let mut length = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-            let count = unsafe {
-                libc::recvfrom(
-                    socket.as_raw_fd(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    libc::MSG_TRUNC,
-                    (&raw mut sender).cast(),
-                    &mut length,
-                )
-            };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ENOBUFS) {
+            match recvfrom(&socket, buffer.as_mut_slice(), RecvFlags::TRUNC) {
+                Err(Errno::NOBUFS) => {
                     if let Err(error) = self.scan() {
                         eprintln!("rescan block devices after uevent overflow: {error:#}");
                     }
-                } else if error.kind() != io::ErrorKind::Interrupted {
+                }
+                Err(Errno::INTR) => (),
+                Err(error) => {
                     eprintln!("receive block uevent: {error}");
                     thread::sleep(Duration::from_millis(50));
                 }
-            } else if sender.nl_family == libc::AF_NETLINK as libc::sa_family_t
-                && sender.nl_pid == 0
-            {
-                if count as usize > buffer.len() {
-                    if let Err(error) = self.scan() {
-                        eprintln!("rescan block devices after truncated uevent: {error:#}");
+                Ok((copied, count, Some(sender))) => {
+                    if !SocketAddrNetlink::try_from(sender).is_ok_and(|addr| addr.pid() == 0) {
+                        continue;
                     }
-                } else if let Some(name) = added_disk(&buffer[..count as usize])
-                    && let Err(error) = self.mount_device(name)
-                {
-                    eprintln!("discover block device {name}: {error:#}");
+                    if count > copied {
+                        if let Err(error) = self.scan() {
+                            eprintln!("rescan block devices after truncated uevent: {error:#}");
+                        }
+                    } else if let Some(name) = added_disk(&buffer[..copied])
+                        && let Err(error) = self.mount_device(name)
+                    {
+                        eprintln!("discover block device {name}: {error:#}");
+                    }
                 }
+                Ok(_) => (),
             }
         }
     }
@@ -279,31 +279,15 @@ fn added_disk(message: &[u8]) -> Option<&str> {
 }
 
 fn uevent_socket() -> Result<OwnedFd> {
-    const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            NETLINK_KOBJECT_UEVENT,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).context("open kobject uevent socket");
-    }
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut address: libc::sockaddr_nl = unsafe { zeroed() };
-    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    address.nl_groups = 1;
-    let result = unsafe {
-        libc::bind(
-            socket.as_raw_fd(),
-            (&raw const address).cast(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error()).context("bind kobject uevent multicast group 1");
-    }
+    let socket = socket_with(
+        AddressFamily::NETLINK,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        Some(KOBJECT_UEVENT),
+    )
+    .context("open kobject uevent socket")?;
+    bind(&socket, &SocketAddrNetlink::new(0, 1))
+        .context("bind kobject uevent multicast group 1")?;
     Ok(socket)
 }
 

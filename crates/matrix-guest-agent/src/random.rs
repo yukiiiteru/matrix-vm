@@ -39,20 +39,9 @@ pub fn reseed(seed_hex: &str) -> Result<()> {
 fn decode_seed(hex: &str) -> Result<[u8; 32]> {
     let mut seed = [0; 32];
     ensure!(hex.len() == 2 * seed.len(), "seed_hex must encode 32 bytes");
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    for (decoded, pair) in seed.iter_mut().zip(pairs) {
-        *decoded = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
+    faster_hex::hex_decode(hex.as_bytes(), &mut seed)
+        .map_err(|_| anyhow::anyhow!("seed_hex contains a non-hexadecimal character"))?;
     Ok(seed)
-}
-
-fn nibble(byte: u8) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => anyhow::bail!("seed_hex contains a non-hexadecimal character"),
-    }
 }
 
 #[cfg(test)]

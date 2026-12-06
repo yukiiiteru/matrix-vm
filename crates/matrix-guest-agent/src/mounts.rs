@@ -1,15 +1,14 @@
 use std::{
-    ffi::CString,
     fs, io,
     os::unix::fs::symlink,
     path::Path,
-    ptr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use matrix_core::{model::TimingSpan, telemetry::guest_span};
+use nix::mount::{MsFlags, mount as mount_fs, umount};
 
 use crate::hotplug::BlockMounts;
 
@@ -19,41 +18,31 @@ pub fn mount(
     source: Option<&str>,
     dir: &str,
     fs_type: Option<&str>,
-    flags: libc::c_ulong,
+    flags: MsFlags,
     options: Option<&str>,
 ) -> Result<()> {
-    let cstr = |input: Option<&str>| input.map(CString::new).transpose();
-    let source = cstr(source)?;
-    let target = CString::new(dir)?;
-    let fs_type = cstr(fs_type)?;
-    let options = cstr(options)?;
-    let as_ptr = |s: &Option<CString>| s.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-    let outcome = unsafe {
-        libc::mount(
-            as_ptr(&source),
-            target.as_ptr(),
-            as_ptr(&fs_type),
-            flags,
-            as_ptr(&options).cast(),
-        )
-    };
-    if outcome != 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("mount {dir}"));
-    }
-    Ok(())
+    mount_fs(source, dir, fs_type, flags, options)
+        .map_err(io::Error::from)
+        .with_context(|| format!("mount {dir}"))
 }
 
 pub fn bootstrap() -> Result<()> {
     for (filesystem, target) in [("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev")] {
         fs::create_dir_all(target)?;
-        mount(Some(filesystem), target, Some(filesystem), 0, None)?;
+        mount(
+            Some(filesystem),
+            target,
+            Some(filesystem),
+            MsFlags::empty(),
+            None,
+        )?;
     }
     fs::create_dir_all("/dev/pts")?;
     mount(
         Some("devpts"),
         "/dev/pts",
         Some("devpts"),
-        libc::MS_NOSUID | libc::MS_NOEXEC,
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
         Some("mode=0620,ptmxmode=0666"),
     )?;
     for (target, link) in [
@@ -94,7 +83,7 @@ impl SandboxMounts {
         source: &str,
         target: &str,
         fs_type: Option<&str>,
-        flags: libc::c_ulong,
+        flags: MsFlags,
         options: Option<&str>,
     ) -> Result<()> {
         mount(Some(source), target, fs_type, flags, options)?;
@@ -150,7 +139,13 @@ impl SandboxMounts {
             "lowerdir={},upperdir=/mnt/rw/upper,workdir=/mnt/rw/work",
             targets.join(":")
         );
-        self.add("overlay", SANDBOX, Some("overlay"), 0, Some(&options))?;
+        self.add(
+            "overlay",
+            SANDBOX,
+            Some("overlay"),
+            MsFlags::empty(),
+            Some(&options),
+        )?;
         spans.push(guest_span("guest_mount_overlay", origin, start));
 
         let start = Instant::now();
@@ -161,26 +156,26 @@ impl SandboxMounts {
             "sysfs",
             "/mnt/sandbox/sys",
             Some("sysfs"),
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
             None,
         )?;
         mount(
             None,
             "/mnt/sandbox/sys",
             None,
-            libc::MS_BIND
-                | libc::MS_REMOUNT
-                | libc::MS_RDONLY
-                | libc::MS_NOSUID
-                | libc::MS_NODEV
-                | libc::MS_NOEXEC,
+            MsFlags::MS_BIND
+                | MsFlags::MS_REMOUNT
+                | MsFlags::MS_RDONLY
+                | MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV
+                | MsFlags::MS_NOEXEC,
             None,
         )?;
         self.add(
             "/dev",
             "/mnt/sandbox/dev",
             None,
-            libc::MS_BIND | libc::MS_REC,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
             None,
         )?;
         // The recursive bind brings across the devpts mount made in bootstrap().
@@ -190,21 +185,21 @@ impl SandboxMounts {
             "tmpfs",
             "/mnt/sandbox/dev/shm",
             Some("tmpfs"),
-            libc::MS_NOSUID | libc::MS_NODEV,
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
             Some("mode=1777"),
         )?;
         self.add(
             "/opt/agent",
             "/mnt/sandbox/opt/agent",
             None,
-            libc::MS_BIND,
+            MsFlags::MS_BIND,
             None,
         )?;
         mount(
             None,
             "/mnt/sandbox/opt/agent",
             None,
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
             None,
         )?;
         spans.push(guest_span("guest_mount_virtfs", origin, start));
@@ -245,9 +240,7 @@ pub fn ensure_directory(path: &Path) -> Result<()> {
 }
 
 pub fn unmount_path(path: &str) -> Result<()> {
-    let target = CString::new(path.as_bytes())?;
-    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("unmount {path}"));
-    }
-    Ok(())
+    umount(path)
+        .map_err(io::Error::from)
+        .with_context(|| format!("unmount {path}"))
 }

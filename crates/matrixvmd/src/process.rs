@@ -1,10 +1,7 @@
 use std::{
     fs::{self, File},
     io,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
+    os::{fd::OwnedFd, unix::ffi::OsStrExt},
     path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -13,6 +10,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
+};
 
 pub fn spawn(binary: &Path, dir: &Path) -> Result<Child> {
     let log = File::create(dir.join("vmm.log"))?;
@@ -104,26 +106,20 @@ pub fn wait_or_kill(
     let Some(pid) = locate(socket, saved_pid)? else {
         return Ok(false);
     };
-    let Some(pidfd) = open_pidfd(pid)? else {
-        return Ok(false);
+    let raw_pid = Pid::from_raw(pid.try_into()?).context("invalid recovered VMM PID")?;
+    let pidfd = match pidfd_open(raw_pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::SRCH) => return Ok(false),
+        Err(error) => {
+            return Err(error).context("open pidfd for recovered Cloud Hypervisor process");
+        }
     };
     if !matches_socket(pid, socket)? || poll_exit(&pidfd, Duration::from_secs(5))? {
         return Ok(false);
     }
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            libc::SIGKILL,
-            std::ptr::null::<libc::siginfo_t>(),
-            0_u32,
-        )
-    };
-    if sent != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error).context("kill recovered Cloud Hypervisor process");
-        }
+    match pidfd_send_signal(&pidfd, Signal::KILL) {
+        Ok(()) | Err(Errno::SRCH) => (),
+        Err(error) => return Err(error).context("kill recovered Cloud Hypervisor process"),
     }
     ensure!(
         poll_exit(&pidfd, Duration::from_secs(5))?,
@@ -132,36 +128,15 @@ pub fn wait_or_kill(
     Ok(true)
 }
 
-fn open_pidfd(pid: u32) -> Result<Option<OwnedFd>> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        return Err(error).context("open pidfd for recovered Cloud Hypervisor process");
-    }
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }))
-}
-
 fn poll_exit(pidfd: &OwnedFd, timeout: Duration) -> Result<bool> {
     let deadline = Instant::now() + timeout;
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
     loop {
-        let mut poll = libc::pollfd {
-            fd: pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as libc::c_int;
-        let result = unsafe { libc::poll(&mut poll, 1, remaining) };
-        if result >= 0 {
-            return Ok(result > 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error).context("wait for recovered Cloud Hypervisor process");
+        let remaining = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
+        match poll(&mut fds, Some(&remaining)) {
+            Ok(ready) => return Ok(ready > 0),
+            Err(Errno::INTR) => (),
+            Err(error) => return Err(error).context("wait for recovered Cloud Hypervisor process"),
         }
     }
 }

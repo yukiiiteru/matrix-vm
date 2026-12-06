@@ -1,10 +1,8 @@
 use std::{
-    ffi::CString,
     fs::{self, File},
     io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,6 +14,10 @@ use matrix_core::{
     storage,
     telemetry::{SpanRecorder, timestamp_ms},
     vsock::GuestRequest,
+};
+use rustix::{
+    fs::{CWD, RenameFlags, renameat_with},
+    io::Errno,
 };
 use serde_json::{Value, json};
 
@@ -151,7 +153,7 @@ impl Daemon {
                 let guest = wait_for_guest(vm, spans)?;
                 let mut seed = [0u8; 32];
                 File::open("/dev/urandom")?.read_exact(&mut seed)?;
-                let seed_hex = seed.iter().map(|byte| format!("{byte:02x}")).collect();
+                let seed_hex = faster_hex::hex_string(&seed);
                 guest_rpc(
                     &guest,
                     spans,
@@ -211,69 +213,19 @@ fn publish_snapshot(
 }
 
 fn publish_no_replace(staging: &Path, destination: &Path) -> ApiResult<()> {
-    let source =
-        CString::new(staging.as_os_str().as_bytes()).context("invalid snapshot staging path")?;
-    let target = CString::new(destination.as_os_str().as_bytes())
-        .context("invalid snapshot destination path")?;
-    // Both paths are in the snapshot directory. Never replace an existing entry,
-    // even if another VM took a snapshot with this name while we were staging.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result != 0 {
-        let error = io::Error::last_os_error();
-        return if matches!(error.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) {
-            Err(snapshot_conflict())
-        } else {
-            Err(ApiError::from(anyhow::Error::from(error).context(format!(
-                "publish snapshot {}",
-                destination.display()
-            ))))
-        };
+    // Keep the no-replace guarantee even if another VM publishes the name concurrently.
+    match renameat_with(CWD, staging, CWD, destination, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => Err(snapshot_conflict()),
+        Err(error) => Err(ApiError::from(
+            anyhow::Error::from(error)
+                .context(format!("publish snapshot {}", destination.display())),
+        )),
     }
-    Ok(())
 }
 
 fn snapshot_digest(ch: &Path) -> Result<String> {
-    let mut config = File::open(ch.join("config.json")).context("open snapshot config.json")?;
-    let mut state = File::open(ch.join("state.json")).context("open snapshot state.json")?;
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("start sha256sum for snapshot")?;
-    let input = (|| -> Result<()> {
-        let mut stdin = child.stdin.take().context("open snapshot digest input")?;
-        io::copy(&mut config, &mut stdin)?;
-        io::copy(&mut state, &mut stdin)?;
-        Ok(())
-    })();
-    let output = child
-        .wait_with_output()
-        .context("wait for snapshot sha256sum")?;
-    input.context("stream snapshot config and state to sha256sum")?;
-    ensure!(
-        output.status.success(),
-        "snapshot sha256sum: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = std::str::from_utf8(&output.stdout)?;
-    let digest = output
-        .split_whitespace()
-        .next()
-        .context("missing snapshot digest")?;
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid snapshot digest"
-    );
-    Ok(digest.into())
+    storage::sha256_files(&[&ch.join("config.json"), &ch.join("state.json")])
 }
 
 struct RestoreSource {

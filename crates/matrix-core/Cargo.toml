@@ -6,10 +6,11 @@ license.workspace = true
 
 [features]
 default = ["host"]
-host = ["dep:libc"]
+host = ["dep:faster-hex", "dep:sha2"]
 
 [dependencies]
 anyhow.workspace = true
-libc = { workspace = true, optional = true }
+faster-hex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }

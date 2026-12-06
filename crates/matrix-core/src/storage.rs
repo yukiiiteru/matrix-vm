@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::{
     model::{AgentManifest, CreateAgent, CreateTask, Images, TaskLayer, TaskManifest},
@@ -43,36 +44,34 @@ pub fn new_id() -> String {
 }
 
 pub fn sha256(path: &Path) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "{} is not a file",
-        path.display()
-    );
-    let output = Command::new("sha256sum")
-        .arg("--")
-        .arg(path)
-        .output()
-        .with_context(|| format!("hash {}", path.display()))?;
-    ensure!(
-        output.status.success(),
-        "hash {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    // sha256sum prefixes escaped file names with a backslash.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let digest = text
-        .trim_start_matches('\\')
-        .split_whitespace()
-        .next()
-        .context("missing SHA-256 digest")?;
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid SHA-256 digest for {}",
-        path.display()
-    );
-    Ok(digest.into())
+    sha256_files(&[path])
+}
+
+/// Hash the concatenated bytes of the files in the specified order.
+pub fn sha256_files(paths: &[&Path]) -> Result<String> {
+    let mut digest = Sha256::new();
+    for path in paths {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "{} is not a file",
+            path.display()
+        );
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        loop {
+            let chunk = match reader.fill_buf() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.with_context(|| format!("hash {}", path.display()))?,
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            digest.update(chunk);
+            let len = chunk.len();
+            reader.consume(len);
+        }
+    }
+    Ok(faster_hex::hex_string(&digest.finalize()))
 }
 
 pub fn run(command: &mut Command) -> Result<()> {
@@ -209,7 +208,7 @@ fn publish_image<T: Serialize>(
         let manifest = build(&temp, &destination)?;
         write_json(&temp.join("manifest.json"), &manifest)?;
         fs::rename(&temp, &destination).map_err(|err| {
-            if err.raw_os_error() == Some(libc::ENOTEMPTY) {
+            if err.kind() == io::ErrorKind::DirectoryNotEmpty {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("image {name} already exists"),
@@ -283,4 +282,31 @@ fn list_manifests<T: DeserializeOwned>(directory: &Path) -> Result<Vec<T>> {
     }
     manifests.sort();
     manifests.iter().map(|path| read_json(path)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_hash_is_sha256_of_concatenated_file_bytes() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("matrix-sha-{}", new_id()));
+        fs::create_dir(&directory)?;
+        let result = (|| {
+            let config = directory.join("config.json");
+            let state = directory.join("state.json");
+            fs::write(&config, b"a")?;
+            fs::write(&state, b"bc")?;
+            let digest = sha256_files(&[&config, &state])?;
+            assert_eq!(
+                digest,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+            fs::write(&config, b"abc")?;
+            assert_eq!(sha256(&config)?, digest);
+            Ok(())
+        })();
+        let cleaned = fs::remove_dir_all(directory);
+        result.and(cleaned.map_err(Into::into))
+    }
 }

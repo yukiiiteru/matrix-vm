@@ -1,15 +1,23 @@
 use std::{
     ffi::CString,
     fs, io,
-    mem::{size_of, zeroed},
     net::Ipv4Addr,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::OwnedFd,
     path::Path,
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use rustix::{
+    io::Errno,
+    net::{
+        AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, connect,
+        netlink::SocketAddrNetlink,
+        recv, send, socket_with,
+        sockopt::{Timeout, set_socket_timeout},
+    },
+};
 
 use crate::mounts::{SANDBOX, ensure_directory};
 
@@ -103,45 +111,17 @@ struct RouteSocket(OwnedFd);
 
 impl RouteSocket {
     fn connect() -> Result<Self> {
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_ROUTE,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error()).context("open route netlink socket");
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut kernel: libc::sockaddr_nl = unsafe { zeroed() };
-        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        let result = unsafe {
-            libc::connect(
-                fd.as_raw_fd(),
-                (&raw const kernel).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error()).context("connect route netlink socket");
-        }
-        let timeout = libc::timeval {
-            tv_sec: 2,
-            tv_usec: 0,
-        };
-        let result = unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                (&raw const timeout).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error()).context("set netlink timeout");
-        }
+        // NETLINK_ROUTE is protocol zero.
+        let fd = socket_with(
+            AddressFamily::NETLINK,
+            SocketType::RAW,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .context("open route netlink socket")?;
+        connect(&fd, &SocketAddrNetlink::new(0, 0)).context("connect route netlink socket")?;
+        set_socket_timeout(&fd, Timeout::Recv, Some(Duration::from_secs(2)))
+            .context("set netlink timeout")?;
         Ok(Self(fd))
     }
 
@@ -201,21 +181,15 @@ impl RouteSocket {
         bytes.extend(1_u32.to_ne_bytes());
         bytes.extend(0_u32.to_ne_bytes());
         bytes.extend_from_slice(payload);
-        let fd = self.0.as_raw_fd();
-        let sent = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) };
-        if sent < 0 {
-            return Err(io::Error::last_os_error()).context("send route netlink request");
-        }
-        ensure!(sent as usize == bytes.len(), "short netlink request");
+        let sent =
+            send(&self.0, &bytes, SendFlags::empty()).context("send route netlink request")?;
+        ensure!(sent == bytes.len(), "short netlink request");
         let mut reply = [0u8; 4096];
         let received = loop {
-            let count = unsafe { libc::recv(fd, reply.as_mut_ptr().cast(), reply.len(), 0) };
-            if count >= 0 {
-                break count as usize;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error).context("read route netlink acknowledgment");
+            match recv(&self.0, reply.as_mut_slice(), RecvFlags::empty()) {
+                Ok((_, count)) => break count,
+                Err(Errno::INTR) => (),
+                Err(error) => return Err(error).context("read route netlink acknowledgment"),
             }
         };
         ensure!(received >= HEADER + 4, "short netlink acknowledgment");

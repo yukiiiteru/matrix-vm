@@ -2,16 +2,13 @@ mod daemon;
 mod process;
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, c_int},
     fs::{self, File, OpenOptions},
     io::{self, BufReader},
     net::Shutdown,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            fs::FileTypeExt,
-            net::{UnixListener, UnixStream},
-        },
+    os::unix::{
+        fs::FileTypeExt,
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
@@ -29,6 +26,12 @@ use matrix_core::{
     model::{DEFAULT_DATA_DIR, DEFAULT_SOCKET},
 };
 
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use rustix::{
+    fs::{FlockOperation, Mode, flock},
+    process::umask,
+};
+
 use daemon::Daemon;
 
 #[derive(Parser)]
@@ -44,14 +47,14 @@ struct Args {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn request_stop(_: libc::c_int) {
+extern "C" fn request_stop(_: c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     // Access to this socket grants control over VMs and image source paths.
-    unsafe { libc::umask(0o077) };
+    umask(Mode::RWXG | Mode::RWXO);
     fs::create_dir_all(&args.data_dir)?;
     let data = args.data_dir.canonicalize()?;
     let _lock = lock_data_dir(&data)?;
@@ -139,10 +142,8 @@ fn lock_data_dir(data: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(data.join("matrixvmd.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error())
-            .context("lock data directory (another matrixvmd may be running)");
-    }
+    flock(&lock, FlockOperation::NonBlockingLockExclusive)
+        .context("lock data directory (another matrixvmd may be running)")?;
     Ok(lock)
 }
 
@@ -190,13 +191,14 @@ fn bind_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn install_signals() -> Result<()> {
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = request_stop as *const () as usize;
-    unsafe { libc::sigemptyset(&mut action.sa_mask) };
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error()).context("install daemon shutdown handler");
-        }
+    let action = SigAction::new(
+        SigHandler::Handler(request_stop),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for signal in [Signal::SIGTERM, Signal::SIGINT] {
+        // The handler only updates the atomic stop flag.
+        unsafe { sigaction(signal, &action) }.context("install daemon shutdown handler")?;
     }
     Ok(())
 }

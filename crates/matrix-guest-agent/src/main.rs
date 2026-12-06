@@ -11,7 +11,6 @@ use std::{
     mem::{size_of, zeroed},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
-    ptr,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -118,7 +117,7 @@ impl Agent {
             GuestRequest::DropCaches => {
                 let state = self.state.lock().unwrap();
                 ensure!(!state.stopping, "guest is shutting down");
-                unsafe { libc::sync() };
+                rustix::fs::sync();
                 fs::write("/proc/sys/vm/drop_caches", "3").context("drop guest page cache")?;
                 Ok((
                     vec![guest_span("guest_drop_caches", self.origin, start)],
@@ -203,7 +202,7 @@ impl Agent {
                 let drained = guest_span("guest_shutdown_drain", self.origin, start);
                 let start = Instant::now();
                 let outcome = state.mounts.shutdown();
-                unsafe { libc::sync() };
+                rustix::fs::sync();
                 outcome?;
                 Ok((
                     vec![
@@ -301,23 +300,15 @@ fn serve() -> Result<()> {
         idle: Condvar::new(),
     });
     loop {
-        let fd = unsafe {
-            libc::accept4(
-                listener.as_raw_fd(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                libc::SOCK_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
+        let file = match rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
                 eprintln!("accept guest vsock: {error}");
                 thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            continue;
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+        };
         let agent = Arc::clone(&agent);
         if let Err(error) = thread::Builder::new()
             .name("guest-rpc".into())
@@ -333,15 +324,20 @@ fn serve() -> Result<()> {
 }
 
 fn bind_vsock() -> Result<OwnedFd> {
-    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).context("create AF_VSOCK listener");
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, listen, socket_with};
+
+    let fd = socket_with(
+        AddressFamily::VSOCK,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .context("create AF_VSOCK listener")?;
     let mut addr: libc::sockaddr_vm = unsafe { zeroed() };
     addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
     addr.svm_port = GUEST_PORT;
     addr.svm_cid = libc::VMADDR_CID_ANY;
+    // rustix has the socket family but no typed sockaddr_vm.
     let bound = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -349,8 +345,9 @@ fn bind_vsock() -> Result<OwnedFd> {
             size_of::<libc::sockaddr_vm>() as libc::socklen_t,
         )
     };
-    if bound != 0 || unsafe { libc::listen(fd.as_raw_fd(), 32) } != 0 {
+    if bound != 0 {
         return Err(io::Error::last_os_error()).context("listen on guest vsock port 5000");
     }
+    listen(&fd, 32).context("listen on guest vsock port 5000")?;
     Ok(fd)
 }

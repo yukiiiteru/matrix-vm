@@ -1,18 +1,28 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
-    mem::size_of,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{fs::OpenOptionsExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use matrix_core::{model::ExecRequest, vsock::TtyFrame};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{Mode, OFlags, open},
+    io::Errno,
+    net::{
+        Shutdown, shutdown,
+        sockopt::{Timeout, set_socket_timeout},
+    },
+    pipe::{PipeFlags, pipe_with},
+    process::Pid,
+    pty::{ptsname, unlockpt},
+    termios::{Winsize, tcsetwinsize},
+};
 
 use crate::exec::{ChildRequest, ExecDefaults, Reaper, decode_status};
 
@@ -31,25 +41,24 @@ impl Session {
     ) -> Result<Self> {
         ensure!(cols > 0 && rows > 0, "TTY dimensions must be nonzero");
         let request = serde_json::to_vec(&ChildRequest::prepare(request, defaults, true)?)?;
-        let master = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-            .open("/dev/ptmx")
-            .context("open PTY master")?;
-        let unlock: libc::c_int = 0;
-        let mut number: libc::c_uint = 0;
-        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK, &raw const unlock) } != 0
-            || unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &raw mut number) } != 0
-        {
-            return Err(io::Error::last_os_error()).context("unlock and locate PTY slave");
-        }
-        let slave = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(format!("/dev/pts/{number}"))
-            .context("open PTY slave")?;
+        let master = File::from(
+            open(
+                "/dev/ptmx",
+                OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("open PTY master")?,
+        );
+        unlockpt(&master).context("unlock PTY slave")?;
+        let slave_path = ptsname(&master, Vec::new()).context("locate PTY slave")?;
+        let slave = File::from(
+            open(
+                slave_path.as_c_str(),
+                OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("open PTY slave")?,
+        );
         resize(&master, cols, rows)?;
         Ok(Self {
             master,
@@ -64,7 +73,9 @@ impl Session {
             slave,
             request,
         } = self;
-        let (read, mut write) = request_pipe()?;
+        let (read, write) =
+            pipe_with(PipeFlags::CLOEXEC).context("create TTY child request pipe")?;
+        let mut write = File::from(write);
         let fd = read.as_raw_fd();
         let mut command = Command::new("/init");
         command
@@ -83,7 +94,7 @@ impl Session {
             });
         }
         let helper = reaper.spawn(&mut command)?;
-        let pid = helper.child.id() as libc::pid_t;
+        let pid = Pid::from_child(&helper.child);
         let token = helper.token;
         drop(command);
         drop(read);
@@ -119,7 +130,7 @@ impl Session {
                 .join()
                 .map_err(|_| anyhow::anyhow!("TTY output worker panicked"));
             done.store(true, Ordering::Relaxed);
-            unsafe { libc::shutdown(stream.as_raw_fd(), libc::SHUT_RD) };
+            let _ = shutdown(stream, Shutdown::Read);
             let input = input
                 .join()
                 .map_err(|_| anyhow::anyhow!("TTY input worker panicked"));
@@ -130,46 +141,23 @@ impl Session {
     }
 }
 
-fn request_pipe() -> Result<(OwnedFd, File)> {
-    let mut fds = [-1; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error()).context("create TTY child request pipe");
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
-}
-
 pub fn set_write_timeout(stream: &File) -> Result<()> {
-    let timeout = libc::timeval {
-        tv_sec: 15,
-        tv_usec: 0,
-    };
-    if unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&raw const timeout).cast(),
-            size_of::<libc::timeval>() as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error()).context("set TTY send timeout");
-    }
-    Ok(())
+    set_socket_timeout(stream, Timeout::Send, Some(Duration::from_secs(15)))
+        .context("set TTY send timeout")
 }
 
 fn resize(master: &File, cols: u16, rows: u16) -> Result<()> {
     ensure!(cols > 0 && rows > 0, "TTY dimensions must be nonzero");
-    let size = libc::winsize {
-        ws_col: cols,
-        ws_row: rows,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) } != 0 {
-        return Err(io::Error::last_os_error()).context("resize guest PTY");
-    }
-    Ok(())
+    tcsetwinsize(
+        master,
+        Winsize {
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .context("resize guest PTY")
 }
 
 fn pump_input(stream: &File, master: &File, done: &AtomicBool) -> Result<()> {
@@ -198,19 +186,18 @@ fn write_master(
             Ok(count) => data = &data[count..],
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let mut fds = [
-                    libc::pollfd {
-                        fd: master.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: stream.as_raw_fd(),
-                        events: libc::POLLRDHUP,
-                        revents: 0,
-                    },
+                    PollFd::new(master, PollFlags::OUT),
+                    PollFd::new(stream, PollFlags::RDHUP),
                 ];
-                poll(&mut fds, 50)?;
-                if fds[1].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 50_000_000,
+                };
+                poll_retry(&mut fds, Some(&timeout))?;
+                if fds[1]
+                    .revents()
+                    .intersects(PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR)
+                {
                     bail!("TTY client disconnected");
                 }
             }
@@ -230,14 +217,7 @@ fn pump_output(mut master: &File, stream: &File) -> Result<()> {
             Ok(count) => TtyFrame::Stdout(buffer[..count].to_vec()).write(stream)?,
             Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                poll(
-                    &mut [libc::pollfd {
-                        fd: master.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }],
-                    -1,
-                )?;
+                poll_retry(&mut [PollFd::new(master, PollFlags::IN)], None)?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
             Err(error) => return Err(error).context("read guest PTY"),
@@ -245,14 +225,11 @@ fn pump_output(mut master: &File, stream: &File) -> Result<()> {
     }
 }
 
-fn poll(fds: &mut [libc::pollfd], timeout: libc::c_int) -> io::Result<()> {
+fn poll_retry(fds: &mut [PollFd<'_>], timeout: Option<&Timespec>) -> rustix::io::Result<()> {
     loop {
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } >= 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        match poll(fds, timeout) {
+            Err(Errno::INTR) => (),
+            result => return result.map(|_| ()),
         }
     }
 }
@@ -263,7 +240,8 @@ mod tests {
 
     #[test]
     fn pty_pair_applies_window_size_and_drains_output_after_slave_closes() {
-        use std::os::unix::net::UnixStream;
+        use rustix::termios::tcgetwinsize;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
         let defaults = ExecDefaults {
             env: vec![],
@@ -280,11 +258,7 @@ mod tests {
             master, mut slave, ..
         } = Session::prepare(request, &defaults, 80, 24).unwrap();
         resize(&master, 101, 33).unwrap();
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) },
-            0
-        );
+        let size = tcgetwinsize(&slave).unwrap();
         assert_eq!((size.ws_col, size.ws_row), (101, 33));
         slave.write_all(b"hello").unwrap();
         drop(slave);

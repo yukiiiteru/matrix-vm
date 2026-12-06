@@ -20,6 +20,15 @@ use matrix_core::{
     model::{DEFAULT_EXEC_TIMEOUT, ExecRequest, ExecResult, MAX_EXEC_TIMEOUT},
     telemetry::milliseconds,
 };
+use nix::{
+    sched::{CloneFlags, unshare},
+    sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
+    unistd::{ForkResult, chdir, chroot, fork, setsid},
+};
+use rustix::{
+    io::Errno,
+    process::{Pid, WaitOptions, WaitStatus, kill_process, waitpid},
+};
 use serde::{Deserialize, Serialize};
 
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -87,28 +96,25 @@ impl ChildRequest {
 
 #[derive(Clone)]
 pub struct Reaper {
-    active_exec_pids: Arc<Mutex<HashMap<libc::pid_t, Waiter>>>,
+    active_exec_pids: Arc<Mutex<HashMap<Pid, Waiter>>>,
 }
 
 struct Waiter {
     token: u64,
-    status: mpsc::Sender<libc::c_int>,
+    status: mpsc::Sender<WaitStatus>,
 }
 
 pub(crate) struct Spawned {
     pub child: Child,
-    pub status: mpsc::Receiver<libc::c_int>,
+    pub status: mpsc::Receiver<WaitStatus>,
     pub token: u64,
 }
 
 impl Reaper {
     pub fn start() -> Result<Self> {
         // Call before spawning any threads so all of PID 1 inherits the blocked signal.
-        let signals = sigchld_mask()?;
-        let status = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals, ptr::null_mut()) };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status)).context("block SIGCHLD");
-        }
+        let signals = sigchld_mask();
+        signals.thread_block().context("block SIGCHLD")?;
         let reaper = Self {
             active_exec_pids: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -117,25 +123,21 @@ impl Reaper {
             .name("sigchld".into())
             .spawn(move || {
                 loop {
-                    let mut signal = 0;
-                    let error = unsafe { libc::sigwait(&signals, &mut signal) };
-                    if error != 0 {
-                        eprintln!("SIGCHLD sigwait: {}", io::Error::from_raw_os_error(error));
+                    if let Err(error) = signals.wait() {
+                        eprintln!("SIGCHLD sigwait: {error}");
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     let mut active = pids.lock().unwrap();
                     loop {
-                        let mut status = 0;
-                        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-                        if pid > 0 {
-                            if let Some(waiter) = active.remove(&pid) {
-                                let _ = waiter.status.send(status);
+                        match waitpid(None, WaitOptions::NOHANG) {
+                            Ok(Some((pid, status))) => {
+                                if let Some(waiter) = active.remove(&pid) {
+                                    let _ = waiter.status.send(status);
+                                }
                             }
-                        } else if pid == 0
-                            || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
-                        {
-                            break;
+                            Err(Errno::INTR) => (),
+                            _ => break,
                         }
                     }
                 }
@@ -152,7 +154,7 @@ impl Reaper {
             .spawn()
             .with_context(|| format!("spawn {command:?}"))?;
         active.insert(
-            child.id() as libc::pid_t,
+            Pid::from_child(&child),
             Waiter {
                 token,
                 status: send,
@@ -165,11 +167,11 @@ impl Reaper {
         })
     }
 
-    pub(crate) fn hangup(&self, pid: libc::pid_t, token: u64) {
+    pub(crate) fn hangup(&self, pid: Pid, token: u64) {
         let active = self.active_exec_pids.lock().unwrap();
         // Check the spawn token while holding the reaper lock to avoid signaling a reused PID.
         if active.get(&pid).is_some_and(|waiter| waiter.token == token) {
-            unsafe { libc::kill(pid, libc::SIGHUP) };
+            let _ = kill_process(pid, rustix::process::Signal::HUP);
         }
     }
 
@@ -206,7 +208,7 @@ impl Reaper {
             sent.context("send exec request to helper")?;
             Ok((status, stdout, stderr))
         })?;
-        let timed_out = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGUSR1;
+        let timed_out = status.terminating_signal() == Some(libc::SIGUSR1);
         let exit_code = if timed_out {
             124
         } else {
@@ -238,14 +240,10 @@ fn capture(mut pipe: impl Read) -> io::Result<(Vec<u8>, bool)> {
     }
 }
 
-fn sigchld_mask() -> Result<libc::sigset_t> {
-    let mut signals = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sigemptyset(&mut signals) } != 0
-        || unsafe { libc::sigaddset(&mut signals, libc::SIGCHLD) } != 0
-    {
-        return Err(io::Error::last_os_error()).context("build SIGCHLD mask");
-    }
-    Ok(signals)
+fn sigchld_mask() -> SigSet {
+    let mut signals = SigSet::empty();
+    signals.add(Signal::SIGCHLD);
+    signals
 }
 
 static TTY_HANGUP: AtomicBool = AtomicBool::new(false);
@@ -272,7 +270,6 @@ pub fn exec_child(tty_request: Option<OwnedFd>) -> Result<i32> {
         .chain([ptr::null()])
         .collect::<Vec<_>>();
     let workdir = CString::new(request.workdir)?;
-    let signals = sigchld_mask()?;
 
     // This re-executed helper is single-threaded. Prepare the command environment before fork.
     if unsafe { libc::clearenv() } != 0 {
@@ -285,28 +282,30 @@ pub fn exec_child(tty_request: Option<OwnedFd>) -> Result<i32> {
             return Err(io::Error::last_os_error()).context("set command environment");
         }
     }
-    let status = unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, ptr::null_mut()) };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status)).context("unblock SIGCHLD in helper");
-    }
+    sigchld_mask()
+        .thread_unblock()
+        .context("unblock SIGCHLD in helper")?;
     if tty {
         // Install before fork so a disconnect can never strand the namespace child.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = hangup_handler as *const () as usize;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        if unsafe { libc::sigaction(libc::SIGHUP, &action, ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error()).context("handle TTY hangup");
-        }
+        let action = SigAction::new(
+            SigHandler::Handler(hangup_handler),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        // The handler only sets the supervisor's atomic hangup flag.
+        unsafe { sigaction(Signal::SIGHUP, &action) }.context("handle TTY hangup")?;
     }
-    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
-        return Err(io::Error::last_os_error()).context("unshare mount and PID namespaces");
-    }
+    unshare(CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID)
+        .context("unshare mount and PID namespaces")?;
     let deadline = (!tty).then(|| Instant::now() + Duration::from_secs(request.timeout_secs));
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => Err(io::Error::last_os_error()).context("fork sandbox PID 1"),
-        0 => enter_sandbox(&workdir, &pointers, tty),
-        _ => supervise(pid, deadline),
+    // The re-executed helper is single threaded. The child enters the sandbox
+    // and calls exec without running destructors.
+    match unsafe { fork() }.context("fork sandbox PID 1")? {
+        ForkResult::Child => enter_sandbox(&workdir, &pointers, tty),
+        ForkResult::Parent { child } => supervise(
+            Pid::from_raw(child.as_raw()).context("invalid sandbox PID")?,
+            deadline,
+        ),
     }
 }
 
@@ -314,7 +313,7 @@ fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char], tty: bool) -> 
     unsafe {
         if tty {
             libc::signal(libc::SIGHUP, libc::SIG_DFL);
-            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
+            if setsid().is_err() || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
                 libc::perror(c"open controlling terminal".as_ptr());
                 libc::_exit(126);
             }
@@ -331,10 +330,7 @@ fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char], tty: bool) -> 
             libc::perror(c"make sandbox mounts private".as_ptr());
             libc::_exit(126);
         }
-        if libc::chdir(c"/mnt/sandbox".as_ptr()) != 0
-            || libc::chroot(c".".as_ptr()) != 0
-            || libc::chdir(c"/".as_ptr()) != 0
-        {
+        if chdir(c"/mnt/sandbox").is_err() || chroot(c".").is_err() || chdir(c"/").is_err() {
             libc::perror(c"enter sandbox root".as_ptr());
             libc::_exit(126);
         }
@@ -349,7 +345,7 @@ fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char], tty: bool) -> 
             libc::perror(c"mount sandbox proc".as_ptr());
             libc::_exit(126);
         }
-        if libc::chdir(workdir.as_ptr()) != 0 {
+        if chdir(workdir.as_c_str()).is_err() {
             libc::perror(c"change command working directory".as_ptr());
             libc::_exit(126);
         }
@@ -361,18 +357,12 @@ fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char], tty: bool) -> 
     }
 }
 
-fn supervise(pid: libc::pid_t, deadline: Option<Instant>) -> Result<i32> {
-    let mut status = 0;
+fn supervise(pid: Pid, deadline: Option<Instant>) -> Result<i32> {
     loop {
-        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if waited == pid {
-            return Ok(decode_status(status));
-        }
-        if waited < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error).context("wait for sandbox PID 1");
-            }
+        match waitpid(Some(pid), WaitOptions::NOHANG) {
+            Ok(Some((_, status))) => return Ok(decode_status(status)),
+            Ok(None) | Err(Errno::INTR) => (),
+            Err(error) => return Err(error).context("wait for sandbox PID 1"),
         }
         let interval = Duration::from_millis(10);
         let remaining = deadline.map_or(interval, |time| {
@@ -383,35 +373,28 @@ fn supervise(pid: libc::pid_t, deadline: Option<Instant>) -> Result<i32> {
         }
         thread::sleep(remaining.min(interval));
     }
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error).context("kill sandbox PID 1");
-        }
+    match kill_process(pid, rustix::process::Signal::KILL) {
+        Ok(()) | Err(Errno::SRCH) => (),
+        Err(error) => return Err(error).context("kill sandbox PID 1"),
     }
     loop {
-        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-            if deadline.is_none() {
-                return Ok(128 + libc::SIGHUP);
-            }
-            // The caller can distinguish timeout from a command that exits with code 124.
-            unsafe {
-                libc::signal(libc::SIGUSR1, libc::SIG_DFL);
-                libc::raise(libc::SIGUSR1);
-            }
-            bail!("timeout signal did not terminate the helper");
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error).context("reap sandbox PID 1");
+        match waitpid(Some(pid), WaitOptions::empty()) {
+            Ok(Some(_)) => break,
+            Ok(None) | Err(Errno::INTR) => (),
+            Err(error) => return Err(error).context("reap sandbox PID 1"),
         }
     }
+    if deadline.is_none() {
+        return Ok(128 + libc::SIGHUP);
+    }
+    // The caller can distinguish timeout from a command that exits with code 124.
+    unsafe { libc::signal(libc::SIGUSR1, libc::SIG_DFL) };
+    nix::sys::signal::raise(Signal::SIGUSR1)?;
+    bail!("timeout signal did not terminate the helper");
 }
 
-pub(crate) fn decode_status(status: libc::c_int) -> i32 {
-    if libc::WIFEXITED(status) {
-        libc::WEXITSTATUS(status)
-    } else {
-        128 + libc::WTERMSIG(status)
-    }
+pub(crate) fn decode_status(status: WaitStatus) -> i32 {
+    status
+        .exit_status()
+        .unwrap_or_else(|| 128 + libc::WTERMSIG(status.as_raw()))
 }

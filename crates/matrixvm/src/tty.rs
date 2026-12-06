@@ -1,8 +1,9 @@
 use std::{
+    ffi::c_int,
     io::{self, Read, Write},
     net::Shutdown,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     path::Path,
@@ -14,12 +15,18 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use matrix_core::{http, model::ExecTtyRequest, vsock::TtyFrame};
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::{Errno, read},
+    termios::{OptionalActions, Termios, isatty, tcgetattr, tcgetwinsize, tcsetattr},
+};
 
 static RESIZED: AtomicBool = AtomicBool::new(false);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn terminal_signal(signal: libc::c_int) {
-    if signal == libc::SIGWINCH {
+extern "C" fn terminal_signal(signal: c_int) {
+    if signal == Signal::SIGWINCH as c_int {
         RESIZED.store(true, Ordering::Relaxed);
     } else {
         INTERRUPTED.store(signal, Ordering::Relaxed);
@@ -107,6 +114,12 @@ fn receive_output(mut stream: impl Read, mut output: impl Write) -> Result<i32> 
 
 fn send_input(stream: &UnixStream, done: &AtomicBool) -> Result<()> {
     let mut data = [0u8; 8192];
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
     while !done.load(Ordering::Relaxed) {
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             let _ = stream.shutdown(Shutdown::Both);
@@ -116,83 +129,57 @@ fn send_input(stream: &UnixStream, done: &AtomicBool) -> Result<()> {
             let (cols, rows) = terminal_size();
             TtyFrame::Resize { cols, rows }.write(stream)?;
         }
-        let mut fd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => (),
+            Err(error) => return Err(error).context("poll terminal input"),
+        }
+        let count = match read(&stdin, data.as_mut_slice()) {
+            Ok(count) => count,
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error).context("read terminal input"),
         };
-        let ready = unsafe { libc::poll(&mut fd, 1, 50) };
-        if ready == 0 {
-            continue;
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("poll terminal input");
-        }
-        let count = unsafe { libc::read(fd.fd, data.as_mut_ptr().cast(), data.len()) };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("read terminal input");
-        }
         if count == 0 {
             let _ = stream.shutdown(Shutdown::Write);
             return Ok(());
         }
-        TtyFrame::Stdin(data[..count as usize].to_vec()).write(stream)?;
+        TtyFrame::Stdin(data[..count].to_vec()).write(stream)?;
     }
     Ok(())
 }
 
 fn terminal_size() -> (u16, u16) {
-    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) } == 0
-            && size.ws_col > 0
-            && size.ws_row > 0
-        {
-            return (size.ws_col, size.ws_row);
-        }
-    }
-    (80, 24)
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    [stdin.as_fd(), stdout.as_fd()]
+        .into_iter()
+        .filter_map(|fd| tcgetwinsize(fd).ok())
+        .find(|size| size.ws_col > 0 && size.ws_row > 0)
+        .map_or((80, 24), |size| (size.ws_col, size.ws_row))
 }
 
 struct RawMode<'a> {
     fd: BorrowedFd<'a>,
-    saved: libc::termios,
+    saved: Termios,
 }
 
 impl<'a> RawMode<'a> {
     fn enter(fd: BorrowedFd<'a>) -> Result<Option<Self>> {
-        let raw_fd = fd.as_raw_fd();
-        if unsafe { libc::isatty(raw_fd) } == 0 {
+        if !isatty(fd) {
             return Ok(None);
         }
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(raw_fd, &raw mut saved) } != 0 {
-            return Err(io::Error::last_os_error()).context("read terminal settings");
-        }
-        let mut raw = saved;
-        unsafe { libc::cfmakeraw(&raw mut raw) };
-        if unsafe { libc::tcsetattr(raw_fd, libc::TCSANOW, &raw const raw) } != 0 {
-            return Err(io::Error::last_os_error()).context("set raw terminal mode");
-        }
+        let saved = tcgetattr(fd).context("read terminal settings")?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        tcsetattr(fd, OptionalActions::Now, &raw).context("set raw terminal mode")?;
         Ok(Some(Self { fd, saved }))
     }
 }
 
 impl Drop for RawMode<'_> {
     fn drop(&mut self) {
-        while unsafe { libc::tcsetattr(self.fd.as_raw_fd(), libc::TCSANOW, &raw const self.saved) }
-            != 0
-        {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
+        while let Err(error) = tcsetattr(self.fd, OptionalActions::Now, &self.saved) {
+            if error != Errno::INTR {
                 eprintln!("restore terminal settings: {error}");
                 break;
             }
@@ -200,19 +187,25 @@ impl Drop for RawMode<'_> {
     }
 }
 
-struct TerminalSignals(Vec<(libc::c_int, libc::sigaction)>);
+struct TerminalSignals(Vec<(Signal, SigAction)>);
 
 impl TerminalSignals {
     fn install() -> Result<Self> {
         let mut guard = Self(Vec::new());
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = terminal_signal as *const () as usize;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        for signal in [libc::SIGWINCH, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let mut saved = unsafe { std::mem::zeroed() };
-            if unsafe { libc::sigaction(signal, &action, &raw mut saved) } != 0 {
-                return Err(io::Error::last_os_error()).context("install terminal signal handler");
-            }
+        let action = SigAction::new(
+            SigHandler::Handler(terminal_signal),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        for signal in [
+            Signal::SIGWINCH,
+            Signal::SIGINT,
+            Signal::SIGTERM,
+            Signal::SIGHUP,
+        ] {
+            // The handler only updates atomic flags that are read by the input worker.
+            let saved =
+                unsafe { sigaction(signal, &action) }.context("install terminal signal handler")?;
             guard.0.push((signal, saved));
         }
         Ok(guard)
@@ -222,54 +215,42 @@ impl TerminalSignals {
 impl Drop for TerminalSignals {
     fn drop(&mut self) {
         for (signal, saved) in &self.0 {
-            unsafe { libc::sigaction(*signal, saved, std::ptr::null_mut()) };
+            // Restore the action returned by sigaction for this signal.
+            let _ = unsafe { sigaction(*signal, saved) };
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use nix::pty::openpty;
+    use rustix::termios::{LocalModes, SpecialCodeIndex};
 
     use super::*;
 
     #[test]
     fn raw_mode_restores_termios_after_leaving_scope() {
-        let (mut master, mut slave) = (-1, -1);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
-        let (_master, slave) =
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        let settings = || {
-            let mut state: libc::termios = unsafe { std::mem::zeroed() };
-            assert_eq!(
-                unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut state) },
-                0
-            );
-            state
-        };
-        let before = settings();
-        assert_ne!(before.c_lflag & (libc::ICANON | libc::ECHO), 0);
+        let pair = openpty(None, None).unwrap();
+        let before = tcgetattr(&pair.slave).unwrap();
+        let flags = LocalModes::ICANON | LocalModes::ECHO;
+        assert!(before.local_modes.intersects(flags));
         {
-            let _guard = RawMode::enter(slave.as_fd()).unwrap().unwrap();
-            assert_eq!(settings().c_lflag & (libc::ICANON | libc::ECHO), 0);
+            let _guard = RawMode::enter(pair.slave.as_fd()).unwrap().unwrap();
+            assert!(
+                !tcgetattr(&pair.slave)
+                    .unwrap()
+                    .local_modes
+                    .intersects(flags)
+            );
         }
-        let after = settings();
-        assert_eq!(after.c_lflag, before.c_lflag);
-        assert_eq!(after.c_iflag, before.c_iflag);
-        assert_eq!(after.c_oflag, before.c_oflag);
-        assert_eq!(after.c_cflag, before.c_cflag);
-        assert_eq!(after.c_cc, before.c_cc);
+        let after = tcgetattr(&pair.slave).unwrap();
+        assert_eq!(after.input_modes, before.input_modes);
+        assert_eq!(after.output_modes, before.output_modes);
+        assert_eq!(after.control_modes, before.control_modes);
+        assert_eq!(after.local_modes, before.local_modes);
+        for index in [SpecialCodeIndex::VMIN, SpecialCodeIndex::VTIME] {
+            assert_eq!(after.special_codes[index], before.special_codes[index]);
+        }
     }
 
     #[test]
