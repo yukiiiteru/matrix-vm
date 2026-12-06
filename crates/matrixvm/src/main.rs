@@ -34,10 +34,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create and list task and agent images.
     Image {
         #[command(subcommand)]
         command: ImageCommand,
     },
+    /// Boot a sandbox or a diskless template VM.
     Boot {
         #[arg(long, conflicts_with_all = ["task", "agent"])]
         template: bool,
@@ -52,6 +54,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Run a command in a sandbox, optionally with an interactive TTY.
     Exec {
         #[arg(short, long, requires = "tty")]
         interactive: bool,
@@ -67,17 +70,17 @@ enum Command {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
-    Pause {
-        id: String,
-    },
-    Resume {
-        id: String,
-    },
+    /// Pause a running VM.
+    Pause { id: String },
+    /// Resume a paused VM.
+    Resume { id: String },
+    /// Save a named snapshot of a VM.
     Snapshot {
         id: String,
         #[arg(long)]
         name: String,
     },
+    /// Start a sandbox from a template snapshot.
     Restore {
         #[arg(long)]
         snapshot: String,
@@ -88,10 +91,10 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Benchmark cold boot, snapshot restore, or both across task and agent pairs.
     Bench(bench::Args),
-    Shutdown {
-        id: String,
-    },
+    /// Shut down a VM and retain its writable disk.
+    Shutdown { id: String },
     /// Delete a VM and its local data, including its writable disk.
     #[command(visible_alias = "rm")]
     Remove {
@@ -100,7 +103,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// List VMs and their states.
     List,
+    /// Show a VM's state and optionally its operation timings.
     Status {
         id: String,
         #[arg(long)]
@@ -110,6 +115,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ImageCommand {
+    /// Build and register an EROFS task image from a root filesystem directory.
     CreateTask {
         name: String,
         #[arg(long)]
@@ -121,6 +127,7 @@ enum ImageCommand {
         #[arg(long, default_value = DEFAULT_WORKDIR)]
         workdir: String,
     },
+    /// Build and register an EROFS agent image from a directory.
     CreateAgent {
         name: String,
         #[arg(long)]
@@ -130,6 +137,7 @@ enum ImageCommand {
         #[arg(long = "env", value_name = "K=V")]
         env: Vec<String>,
     },
+    /// List registered task and agent images.
     List,
 }
 
