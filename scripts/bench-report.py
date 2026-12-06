@@ -362,6 +362,10 @@ checked_pipe pack upload
 def load_script(url):
     python_download = ("import shutil, sys, urllib.request; "
                        "shutil.copyfileobj(urllib.request.urlopen(sys.argv[1]), sys.stdout.buffer)")
+    python_unpack = (
+        "import sys, tarfile; "
+        "tarfile.open(fileobj=sys.stdin.buffer, mode='r|gz').extractall('/opt/agent-dyn')"
+    )
     return GUEST_PIPE + fr"""
 url={shlex.quote(url)}
 mkdir -p /opt/agent-dyn
@@ -375,8 +379,8 @@ download() {{
     fi
 }}
 unpack() {{
-    if tar --help 2>/dev/null | grep -q -- --no-delay-directory-restore; then
-        tar -xzf - --no-same-owner --no-delay-directory-restore -C /opt/agent-dyn
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c {shlex.quote(python_unpack)}
     else
         tar -xzf - -C /opt/agent-dyn
     fi
