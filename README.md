@@ -82,3 +82,13 @@ Key per-function mean latencies on the restore path:
 - `ch_vm_restore` (`CopyOnWrite`): **11.45 ms**, `ch_vm_resume`: **1.25 ms**
 - `ch_hotplug_disks` (task EROFS + agent EROFS + `rw.ext4`): **0.89 ms**, `ch_hotplug_net`: **0.64 ms**
 - `prepare_rw_disk`: **5.77 ms**, `guest_reseed_rng`: **0.08 ms**, `guest_mount_sandbox`: **7.95 ms**, `guest_configure_net`: **1.29 ms**
+
+### Real-world SWE-bench Lite (5 tasks × 3 real agent harnesses = 15 combinations)
+
+Imported the first 5 SWE-bench Lite images (`swe-astropy-12907`, `swe-astropy-14182`, `swe-django-10914`, `swe-django-10924`, `swe-django-11001` — 11 stacked RO EROFS layers each; **67.1% storage saved** via shared layer deduplication: 1.80 GiB unique vs. 5.46 GiB naive) paired with 3 real hermetic agent harnesses (`codex-cli`, `claude-code-glibc`, `deepseek-harness-node24`). Every VM verified both the agent CLI (`--version`) and the task's Conda Python environment (`import astropy` / `import django`) at `--concurrency 3 --vcpus 2 --mem-mib 1024` (**15/15 succeeded, 0 failures** in both modes):
+
+| Mode | Mean launch (ms) | p50 launch (ms) | p95 launch (ms) | Batch (ms) | Instances/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold boot (15 VMs) | 884.82 | 884.64 | 920.00 | 6351.96 | 2.36 |
+| Snapshot restore + 13 PCI hotplugs (15 VMs) | 298.48 | 290.45 | 369.26 | 4287.65 | 3.50 |
+| **Speedup** | **2.96×** | **3.05×** | **2.49×** | **1.48×** | **1.48×** |
