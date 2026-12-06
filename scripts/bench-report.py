@@ -374,7 +374,13 @@ download() {{
         wget -qO- "$url"
     fi
 }}
-unpack() {{ tar -xzf - -C /opt/agent-dyn; }}
+unpack() {{
+    if tar --help 2>/dev/null | grep -q -- --no-delay-directory-restore; then
+        tar -xzf - --no-same-owner --no-delay-directory-restore -C /opt/agent-dyn
+    else
+        tar -xzf - -C /opt/agent-dyn
+    fi
+}}
 checked_pipe download unpack
 chmod -R a-w /opt/agent-dyn
 if size=$(du -sb /opt/agent-dyn 2>/dev/null); then
