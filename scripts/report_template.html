@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>/*__TITLE__*/</title>
+<style>
+:root {
+    color-scheme: light;
+    --ink: #172335;
+    --muted: #4c5e73;
+    --line: #dbe3ed;
+    --boot: #235991;
+    --load: #5584b9;
+    --cold: #8051a2;
+    --restore: #087a67;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #f3f6fa; line-height: 1.5; }
+main { max-width: 80rem; margin: auto; padding: clamp(1rem, 4vw, 3.5rem); }
+header { border-bottom: 1px solid var(--line); margin-bottom: 1.5rem; padding-bottom: 1.4rem; }
+h1 { font-size: clamp(1.9rem, 4vw, 3.2rem); letter-spacing: -.045em; line-height: 1.12; margin: .25rem 0 .7rem; }
+h2 { font-size: 1.15rem; letter-spacing: -.02em; margin: 0 0 .75rem; }
+h3 { font-size: .95rem; margin: 0 0 .6rem; }
+p { margin: .35rem 0 .65rem; }
+.meta, .muted, .kpi p, .instance-detail, .assumptions { color: var(--muted); }
+.pills, .legend { display: flex; flex-wrap: wrap; gap: .5rem; list-style: none; padding: 0; margin: .85rem 0 0; }
+.pills li { border: 1px solid var(--line); background: #fff; font-size: .82rem; border-radius: 2rem; padding: .23rem .65rem; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .85rem; }
+.panel, .kpi { border: 1px solid var(--line); background: white; border-radius: .85rem; }
+.panel { margin-top: 1rem; padding: clamp(.85rem, 2vw, 1.5rem); min-width: 0; }
+.kpi { padding: 1rem; }
+.kpi h2 { font-size: .87rem; color: var(--muted); margin-bottom: .3rem; }
+.kpi strong { font-size: clamp(1.4rem, 3vw, 2rem); letter-spacing: -.04em; }
+.kpi p, .legend, .note, .assumptions { font-size: .84rem; }
+.legend { gap: .65rem 1.2rem; margin-bottom: 1rem; }
+.key { display: inline-block; width: .7rem; height: .7rem; border-radius: .15rem; margin-right: .35rem; }
+.boot { fill: var(--boot); background: var(--boot); }
+.load { fill: var(--load); background: var(--load); }
+.cold { fill: var(--cold); background: var(--cold); }
+.restore { fill: var(--restore); background: var(--restore); }
+.chart-group { border-top: 1px solid var(--line); padding: .7rem 0; }
+.bar-row { display: grid; grid-template-columns: minmax(7rem, 13rem) minmax(2rem, 1fr) minmax(4.5rem, 6rem); align-items: center; gap: .55rem; font-size: .85rem; margin-bottom: .25rem; }
+.bar-row svg { display: block; width: 100%; background: #f0f3f7; border-radius: .2rem; }
+.value { text-align: right; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: .86rem; }
+th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .55rem .65rem; vertical-align: top; overflow-wrap: anywhere; }
+th { background: #edf2f8; color: #26394d; font-weight: 650; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:nth-child(even) { background: #f8fafc; }
+.columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; }
+.assumptions { padding-left: 1.2rem; margin-bottom: 0; }
+.instance-detail { display: block; font-size: .78rem; margin-top: .22rem; }
+.pass, .fail { display: inline-block; padding: .12rem .45rem; border-radius: .4rem; font-size: .76rem; font-weight: 650; }
+.pass { color: #075744; background: #d9f3e9; }
+.fail { color: #922330; background: #fbe4e8; }
+details { margin-top: .2rem; }
+summary { cursor: pointer; }
+@media (max-width: 48rem) {
+    .columns { grid-template-columns: 1fr; gap: 0; }
+    .bar-row { grid-template-columns: minmax(6.5rem, 9rem) minmax(1.5rem, 1fr) 4.5rem; }
+}
+@media print {
+    * { print-color-adjust: exact; }
+    body { background: white; }
+    main { padding: 0; }
+    thead { display: table-header-group; }
+    tr, .kpi, .chart-group { break-inside: avoid; }
+    h2 { break-after: avoid; }
+    .table-wrap { overflow: visible; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+    <h1>/*__TITLE__*/</h1>
+    <p class="meta">/*__HOST__*/</p>
+    <ul class="pills">/*__CONFIG__*/</ul>
+</header>
+<section class="kpis" aria-label="Key metrics">/*__KPIS__*/</section>
+/*__DIAGNOSTICS__*/
+<section class="panel">
+    <h2>Three-way launch latency</h2>
+    <ul class="legend">
+        <li><span class="key boot"></span>Dynamic cold boot</li>
+        <li><span class="key load"></span>Agent transfer and extraction</li>
+        <li><span class="key cold"></span>Cold EROFS</li>
+        <li><span class="key restore"></span>Snapshot restore + hotplug</li>
+    </ul>
+    /*__CHART__*/
+    <p class="note muted">Launch time ends at readiness. Dynamic percentile bars use the boot and load times at the corresponding total-latency rank. Batch throughput includes verification and VM removal for dynamic loading, and verification and shutdown for the EROFS modes.</p>
+    /*__BATCH__*/
+</section>
+<section class="panel">
+    <h2>Host and guest span breakdown</h2>
+    <p class="note muted">Spans can overlap. Guest durations use the guest monotonic clock.</p>
+    /*__SPANS__*/
+</section>
+<section class="panel">
+    <h2>Agent build time</h2>
+    /*__BUILD__*/
+</section>
+<div class="columns">
+    <section class="panel">
+        <h2>Change cost for the sampled matrix</h2>
+        /*__CHANGE__*/
+    </section>
+    <section class="panel">
+        <h2>Sampled task layer storage</h2>
+        /*__STORAGE__*/
+    </section>
+</div>
+<section class="panel">
+    <h2>1,000 × 10 scale projection</h2>
+    <p class="meta">/*__COMBINATIONS__*/ task and agent combinations</p>
+    /*__PROJECTION__*/
+    <ul class="assumptions">/*__ASSUMPTIONS__*/</ul>
+</section>
+<section class="panel">
+    <h2>Per-instance matrix</h2>
+    /*__INSTANCES__*/
+</section>
+</main>
+<script id="report-data" type="application/json">/*__REPORT_DATA__*/</script>
+</body>
+</html>
