@@ -20,6 +20,18 @@ SPEC.loader.exec_module(bench_report)
 
 
 class CliTests(unittest.TestCase):
+    def test_launch_uses_run_for_new_sandboxes_and_templates(self):
+        args = bench_report.parse_args(["--tasks", "alpha", "--agents", "a", "--skip-restore"])
+        matrix = bench_report.Matrix(args)
+        for options, flags in [
+            ({"task": "alpha", "agent": "a"}, ("--task", "alpha", "--agent", "a")),
+            ({}, ("--template",)),
+        ]:
+            with self.subTest(flags=flags), patch.object(matrix, "call",
+                    return_value={"vm": {"state": "Running"}}) as cli:
+                with matrix.launch("example", **options) as (vm_id, _):
+                    cli.assert_called_once_with("run", *flags, *matrix.resources, "--name", vm_id)
+
     def test_defaults_and_socket_environment(self):
         with patch.dict(os.environ, {"MATRIXVM_SOCKET": "/tmp/custom.sock"}):
             args = bench_report.parse_args(["--tasks", "alpha, beta", "--agents", "a",

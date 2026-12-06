@@ -86,8 +86,8 @@ Implement:
 - `matrixvm image create-task <name> --from-dir <dir> [--base-layer <erofs>...] [--env K=V]... [--workdir <dir>]`
 - `matrixvm image create-agent <name> --from-dir <dir> [--bin-dir /opt/agent/bin] [--env K=V]...`
 - `matrixvm image list`
-- `matrixvm boot --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]`
-- `matrixvm boot --template [--vcpus 2] [--mem-mib 1024] [--name <id>]`
+- `matrixvm run --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]`
+- `matrixvm run --template [--vcpus 2] [--mem-mib 1024] [--name <id>]`
 - `matrixvm exec <vm-id> [--workdir <dir>] [--env K=V]... -- <cmd...>`
 - `matrixvm shutdown <vm-id>`
 - `matrixvm list` / `matrixvm status <vm-id> [--timings]`
@@ -97,7 +97,7 @@ Print a readable summary table showing total duration and per-function span brea
 ## Acceptance Criteria
 - [ ] `cargo build --workspace` succeeds cleanly.
 - [ ] `matrixvm image create-task` builds both a single-layer task EROFS and a 2-layer stacked task EROFS; `matrixvm image create-agent` builds a mock agent EROFS.
-- [ ] `matrixvm boot --task <t> --agent <a>` boots a VM, prints total + per-function timing breakdown, and transitions state to `Running`.
+- [ ] `matrixvm run --task <t> --agent <a>` boots a VM, prints total + per-function timing breakdown, and transitions state to `Running`.
 - [ ] `matrixvm exec <id> -- which <agent-bin>` resolves `<agent_bin_dir>/<agent-bin>`, running multiple consecutive `exec` calls succeeds (verifying no `ENOMEM` / `ECHILD` bugs and `/proc` shows only sandbox PIDs), and running the mock agent succeeds inside the task rootfs.
 - [ ] Writing to `/opt/agent` fails with read-only filesystem (`EROFS`).
 - [ ] Writing to the task workspace succeeds and **persists** inside `vms/<id>/rw.ext4` on the host after `matrixvm shutdown <id>` (verified by inspecting `rw.ext4` via `debugfs` or re-mounting).

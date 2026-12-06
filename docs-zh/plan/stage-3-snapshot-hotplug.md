@@ -72,7 +72,7 @@
     4. `--mode compare` 时在相同缓存条件下并排对比 `cold` 与 `restore`，客观报告实测加速比。
 
 ## 验收标准
-- [ ] `matrixvm boot --template` → `matrixvm snapshot <id> --name base-s0` 能成功生成不可变模板快照（并拒绝覆盖已有 `base-s0` 或恢复非模板快照）。
+- [ ] `matrixvm run --template` → `matrixvm snapshot <id> --name base-s0` 能成功生成不可变模板快照（并拒绝覆盖已有 `base-s0` 或恢复非模板快照）。
 - [ ] `matrixvm restore --snapshot base-s0 --task <t> --agent <a>` 通过 PCI 热插拔成功启动就绪沙箱；客户机 netlink 监听器无需人工干预即自动挂载热插拔磁盘。
 - [ ] 从同一份 `base-s0` 快照**并发恢复 4 台及以上 VM** 全部成功，并满足：
   - 验证 CoW 文件内存映射生效（`/proc/<vmm-pid>/smaps` 中可见 `memory-ranges` 以 `MAP_PRIVATE`/共享页方式映射）

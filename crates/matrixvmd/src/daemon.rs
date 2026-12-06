@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use crate::process;
 
 const VM_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const PERSISTENT_RW_MARKER: &str = "persistent-rw";
 
 struct ApiError {
     status: u16,
@@ -43,6 +44,7 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 enum Launch {
     Boot,
     Restore,
+    Start,
 }
 
 impl ApiError {
@@ -287,7 +289,9 @@ impl Daemon {
             }
             clear_sockets(&vm.dir)?;
             if record.state == VmState::Starting {
-                remove_file(&vm.dir.join("rw.ext4"))?;
+                if !vm.dir.join(PERSISTENT_RW_MARKER).try_exists()? {
+                    remove_file(&vm.dir.join("rw.ext4"))?;
+                }
                 remove_restore_dir(&vm.dir)?;
             }
             if !matches!(record.state, VmState::Failed | VmState::Stopped)
@@ -446,6 +450,9 @@ impl Daemon {
                 let input: RestoreRequest = body(&request)?;
                 Response::from_json(201, &self.restore(input)?)?
             }
+            ("POST", ["", "v1", "vms", id, "start"]) => {
+                Response::from_json(200, &self.start_vm((*id).into())?)?
+            }
             ("POST", ["", "v1", "vms", id, "snapshot"]) => {
                 let input: SnapshotRequest = body(&request)?;
                 Response::from_json(201, &self.snapshot(self.vm(id)?.as_ref(), input)?)?
@@ -507,17 +514,16 @@ impl Daemon {
 
     fn boot(&self, input: BootRequest) -> ApiResult<VmOperation> {
         let spans = SpanRecorder::new();
-        let memory_bytes = input
-            .mem_mib
-            .checked_mul(1024 * 1024)
-            .filter(|bytes| *bytes != 0)
-            .ok_or_else(|| ApiError::message(400, "invalid mem_mib"))?;
+        boot_memory_bytes(input.mem_mib).map_err(|err| ApiError::new(400, err))?;
         if input.vcpus == 0 {
             return Err(ApiError::message(400, "vcpus must be at least 1"));
         }
         let manifests = match (input.template, &input.task, &input.agent) {
             (true, None, None) => None,
-            (false, Some(task), Some(agent)) => Some(self.sandbox_images(task, agent)?),
+            (false, Some(task), Some(agent)) => Some(
+                self.sandbox_images(task, agent)
+                    .map_err(|err| ApiError::new(400, err))?,
+            ),
             _ => {
                 return Err(ApiError::message(
                     400,
@@ -534,30 +540,99 @@ impl Daemon {
             Launch::Boot,
             spans,
             |vm, record, spans, tap_created| {
-                self.start_vm(vm, record, manifests, memory_bytes, spans, tap_created)
+                self.cold_boot(vm, record, manifests, Launch::Boot, spans, tap_created)
             },
         )
     }
 
-    fn sandbox_images(&self, task: &str, agent: &str) -> ApiResult<(TaskManifest, AgentManifest)> {
+    fn sandbox_images(&self, task: &str, agent: &str) -> Result<(TaskManifest, AgentManifest)> {
         let images = self.data.join("images");
-        let task = storage::task_manifest(&images, task).map_err(|err| ApiError::new(400, err))?;
-        let agent =
-            storage::agent_manifest(&images, agent).map_err(|err| ApiError::new(400, err))?;
+        let task = storage::task_manifest(&images, task)?;
+        let agent = storage::agent_manifest(&images, agent)?;
         Ok((task, agent))
+    }
+
+    fn start_vm(&self, id: String) -> ApiResult<VmOperation> {
+        let spans = SpanRecorder::new();
+        storage::validate_name(&id).map_err(|err| ApiError::new(400, err))?;
+        let vm = self.vm(&id)?;
+        let _lifecycle = vm.lifecycle.lock().unwrap();
+        self.require_registered(&id, &vm)?;
+        let mut record = vm.record();
+        if record.template {
+            return Err(ApiError::message(409, "cannot start a template VM"));
+        }
+        if record.state != VmState::Stopped {
+            return Err(ApiError::message(409, "VM is not stopped"));
+        }
+        match fs::metadata(vm.dir.join("rw.ext4")) {
+            Ok(metadata) if metadata.is_file() => (),
+            Ok(_) => {
+                return Err(ApiError::message(
+                    409,
+                    "VM writable disk rw.ext4 is not a file",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(ApiError::message(
+                    409,
+                    "VM writable disk rw.ext4 is missing",
+                ));
+            }
+            Err(error) => Err(error).context("check VM writable disk rw.ext4")?,
+        }
+
+        // Write the marker before publishing Starting so crash recovery preserves the disk.
+        storage::write_json(&vm.dir.join(PERSISTENT_RW_MARKER), &true)?;
+        record.state = VmState::Starting;
+        record.error = None;
+        record = vm.save(record)?;
+        self.launch_locked(
+            &vm,
+            record,
+            Launch::Start,
+            spans,
+            |vm, record, spans, tap_created| {
+                clear_sockets(&vm.dir)?;
+                remove_restore_dir(&vm.dir)?;
+                remove_dir_or_link(&vm.dir.join("restore-source"))?;
+                let manifests = spans.measure("validate_start_images", || -> Result<_> {
+                    let task = record.task.as_deref().context("VM has no task image")?;
+                    let agent = record.agent.as_deref().context("VM has no agent image")?;
+                    let (task, agent) = self.sandbox_images(task, agent)?;
+                    for path in task
+                        .layers
+                        .iter()
+                        .map(|layer| &layer.path)
+                        .chain([&agent.path])
+                    {
+                        ensure!(
+                            path.is_file(),
+                            "VM image file {} is missing or is not a file",
+                            path.display()
+                        );
+                    }
+                    Ok((task, agent))
+                })?;
+                self.cold_boot(
+                    vm,
+                    record,
+                    Some(manifests),
+                    Launch::Start,
+                    spans,
+                    tap_created,
+                )
+            },
+        )
     }
 
     fn launch(
         &self,
         mut record: VmRecord,
         launch: Launch,
-        mut spans: SpanRecorder,
+        spans: SpanRecorder,
         start: impl FnOnce(&Vm, &mut VmRecord, &mut SpanRecorder, &mut bool) -> Result<()>,
     ) -> ApiResult<VmOperation> {
-        let (op, success, failure) = match launch {
-            Launch::Boot => ("boot", "vm_created", "vm_boot_failed"),
-            Launch::Restore => ("restore", "vm_restored", "vm_restore_failed"),
-        };
         storage::validate_name(&record.id).map_err(|err| ApiError::new(400, err))?;
         let dir = self.data.join("vms").join(&record.id);
         for socket in ["ch.sock", "vsock.sock"] {
@@ -584,23 +659,39 @@ impl Daemon {
             .write()
             .unwrap()
             .insert(record.id.clone(), Arc::clone(&vm));
+        self.launch_locked(&vm, record, launch, spans, start)
+    }
+
+    fn launch_locked(
+        &self,
+        vm: &Vm,
+        mut record: VmRecord,
+        launch: Launch,
+        mut spans: SpanRecorder,
+        start: impl FnOnce(&Vm, &mut VmRecord, &mut SpanRecorder, &mut bool) -> Result<()>,
+    ) -> ApiResult<VmOperation> {
+        let (op, success, failure) = match launch {
+            Launch::Boot => ("boot", "vm_created", "vm_boot_failed"),
+            Launch::Restore => ("restore", "vm_restored", "vm_restore_failed"),
+            Launch::Start => ("start", "vm_started", "vm_start_failed"),
+        };
         vm.audit(&record, "vm_starting", Value::Null);
 
         let mut tap_created = false;
-        let outcome = start(&vm, &mut record, &mut spans, &mut tap_created).and_then(|()| {
+        let outcome = start(vm, &mut record, &mut spans, &mut tap_created).and_then(|()| {
             record.state = VmState::Running;
             record = vm.save(record.clone())?;
             Ok(())
         });
         if let Err(error) = outcome {
             let mut warnings = vec![];
-            self.rollback_launch(&vm, &mut record, tap_created, &mut warnings);
+            self.rollback_launch(vm, &mut record, tap_created, launch, &mut warnings);
             record.state = VmState::Failed;
             record.error = Some(format!("{error:#}"));
             vm.save(record.clone())?;
             let timing = spans.finish(op, &record);
             vm.timing(&timing);
-            vm.audit(&record, failure, json!({ "error": record.error, "warnings": warnings, "duration_ms": timing.total_ms }));
+            vm.audit(&record, failure, json!({ "operation": op, "error": record.error, "warnings": warnings, "duration_ms": timing.total_ms }));
             for warning in warnings {
                 eprintln!("VM {} rollback: {warning}", record.id);
             }
@@ -609,7 +700,7 @@ impl Daemon {
         let timing = spans.finish(op, &record);
         vm.timing(&timing);
         let mut details = json!({
-            "task": record.task, "agent": record.agent, "template": record.template,
+            "operation": op, "task": record.task, "agent": record.agent, "template": record.template,
             "ip": record.ip, "mac": record.mac, "tap": record.tap, "duration_ms": timing.total_ms,
         });
         if let Some(snapshot) = &record.snapshot {
@@ -623,15 +714,17 @@ impl Daemon {
         })
     }
 
-    fn start_vm(
+    fn cold_boot(
         &self,
         vm: &Vm,
         record: &mut VmRecord,
         manifests: Option<(TaskManifest, AgentManifest)>,
-        memory_bytes: u64,
+        launch: Launch,
         spans: &mut SpanRecorder,
         tap_created: &mut bool,
     ) -> Result<()> {
+        let memory_bytes = boot_memory_bytes(record.mem_mib)?;
+        ensure!(record.vcpus > 0, "vcpus must be at least 1");
         let assets = self.data.join("assets");
         let kernel = assets.join("vmlinux.bin");
         let initramfs = assets.join("initramfs.cpio.gz");
@@ -648,8 +741,12 @@ impl Daemon {
                 snapshot_sha256: None,
             })
         })?;
+        record.snapshot = None;
         *record = vm.save(record.clone())?;
         let (disks, task_serials) = if let Some((task, agent)) = &manifests {
+            if matches!(launch, Launch::Boot) {
+                self.create_rw_disk(vm, spans)?;
+            }
             self.prepare_sandbox(vm, record, task, agent, spans, tap_created)?
         } else {
             (Vec::new(), Vec::new())
@@ -679,6 +776,15 @@ impl Daemon {
         Ok(())
     }
 
+    fn create_rw_disk(&self, vm: &Vm, spans: &mut SpanRecorder) -> Result<()> {
+        spans.measure("prepare_rw_disk", || {
+            storage::clone_rw_disk(
+                &self.data.join("assets/template-rw.ext4"),
+                &vm.dir.join("rw.ext4"),
+            )
+        })
+    }
+
     fn prepare_sandbox(
         &self,
         vm: &Vm,
@@ -704,12 +810,8 @@ impl Daemon {
             readonly: true,
             serial: "agent".into(),
         });
-        let rw = vm.dir.join("rw.ext4");
-        spans.measure("prepare_rw_disk", || {
-            storage::clone_rw_disk(&self.data.join("assets/template-rw.ext4"), &rw)
-        })?;
         disks.push(Disk {
-            path: rw,
+            path: vm.dir.join("rw.ext4"),
             readonly: false,
             serial: "rw-scratch".into(),
         });
@@ -756,6 +858,7 @@ impl Daemon {
         vm: &Vm,
         record: &mut VmRecord,
         tap_created: bool,
+        launch: Launch,
         warnings: &mut Vec<String>,
     ) {
         if vm.child.lock().unwrap().is_some() {
@@ -763,7 +866,10 @@ impl Daemon {
                 warnings.push(format!("vmm.shutdown: {error:#}"));
             }
             match process::wait_or_kill(&vm.child, &vm.dir.join("ch.sock"), record.pid) {
-                Ok(_) => record.pid = None,
+                Ok(_) => {
+                    record.pid = None;
+                    *vm.child.lock().unwrap() = None;
+                }
                 Err(error) => {
                     warnings.push(format!("wait for VMM: {error:#}"));
                     record.pid = vm.child.lock().unwrap().as_ref().map(Child::id);
@@ -777,7 +883,9 @@ impl Daemon {
         if let Err(error) = clear_sockets(&vm.dir) {
             warnings.push(format!("clean up sockets: {error:#}"));
         }
-        if let Err(error) = remove_file(&vm.dir.join("rw.ext4")) {
+        if !matches!(launch, Launch::Start)
+            && let Err(error) = remove_file(&vm.dir.join("rw.ext4"))
+        {
             warnings.push(format!("remove failed launch's writable disk: {error:#}"));
         }
         if record.snapshot.is_some()
@@ -983,6 +1091,7 @@ impl Daemon {
                 warnings.push("Cloud Hypervisor did not exit in time and was killed".into());
             }
             record.pid = None;
+            *vm.child.lock().unwrap() = None;
             spans.measure("cleanup_network", || {
                 self.cleanup_network(&mut record, true)
             })?;
@@ -1160,6 +1269,13 @@ fn starting_record(id: Option<String>, vcpus: u8, mem_mib: u64) -> VmRecord {
     }
 }
 
+fn boot_memory_bytes(mem_mib: u64) -> Result<u64> {
+    mem_mib
+        .checked_mul(1024 * 1024)
+        .filter(|bytes| *bytes != 0)
+        .context("invalid mem_mib")
+}
+
 fn task_digests(task: &TaskManifest) -> Vec<String> {
     task.layers
         .iter()
@@ -1241,11 +1357,17 @@ fn configure_sandbox(
 }
 
 fn remove_restore_dir(vm_dir: &Path) -> Result<()> {
-    let dir = vm_dir.join("restore");
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(()),
+    remove_dir_or_link(&vm_dir.join("restore"))
+}
+
+fn remove_dir_or_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+        }
+        Ok(_) => remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove {}", dir.display())),
+        Err(error) => Err(error).with_context(|| format!("check {}", path.display())),
     }
 }
 
@@ -1352,12 +1474,106 @@ pub(crate) mod tests {
                 body: body.into(),
             })
         }
+
+        fn start(&self, id: &str) -> Response {
+            self.0.dispatch(Request {
+                method: "POST".into(),
+                target: format!("/v1/vms/{id}/start"),
+                body: Vec::new(),
+            })
+        }
     }
 
     impl Drop for TestDaemon {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.data);
         }
+    }
+
+    #[test]
+    fn start_rejects_missing_vm() {
+        let daemon = TestDaemon::new();
+        assert_eq!(daemon.start("missing").status, 404);
+        assert_eq!(daemon.start("invalid name").status, 400);
+    }
+
+    #[test]
+    fn start_rejects_template_vm() -> Result<()> {
+        let daemon = TestDaemon::new();
+        let vm = daemon.vm("template", VmState::Stopped);
+        let mut record = vm.record();
+        record.template = true;
+        vm.save(record)?;
+
+        let response = daemon.start("template");
+        assert_eq!(response.status, 409);
+        let body: Value = serde_json::from_slice(&response.body)?;
+        assert_eq!(body["error"], "cannot start a template VM");
+        assert_eq!(vm.record().state, VmState::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn start_rejects_non_stopped_vms() -> Result<()> {
+        let daemon = TestDaemon::new();
+        for (id, state) in [
+            ("running", VmState::Running),
+            ("paused", VmState::Paused),
+            ("starting", VmState::Starting),
+            ("stopping", VmState::Stopping),
+            ("failed", VmState::Failed),
+        ] {
+            let vm = daemon.vm(id, state);
+            let response = daemon.start(id);
+            assert_eq!(response.status, 409);
+            let body: Value = serde_json::from_slice(&response.body)?;
+            assert_eq!(body["error"], "VM is not stopped");
+            assert_eq!(vm.record().state, state);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn start_rejects_stopped_vm_without_writable_disk() -> Result<()> {
+        let daemon = TestDaemon::new();
+        let vm = daemon.vm("stopped", VmState::Stopped);
+
+        let response = daemon.start("stopped");
+        assert_eq!(response.status, 409);
+        let body: Value = serde_json::from_slice(&response.body)?;
+        assert_eq!(body["error"], "VM writable disk rw.ext4 is missing");
+        assert_eq!(vm.record().state, VmState::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_start_preserves_writable_disk_and_records_failure() -> Result<()> {
+        let daemon = TestDaemon::new();
+        let vm = daemon.vm("stopped", VmState::Stopped);
+        let rw = vm.dir.join("rw.ext4");
+        fs::write(&rw, b"guest data")?;
+        fs::write(vm.dir.join("ch.sock"), [])?;
+        fs::write(vm.dir.join("vsock.sock"), [])?;
+        fs::create_dir(vm.dir.join("restore"))?;
+        std::os::unix::fs::symlink(&rw, vm.dir.join("restore-source"))?;
+
+        let response = daemon.start("stopped");
+        assert_eq!(response.status, 502);
+        assert_eq!(fs::read(&rw)?, b"guest data");
+        for path in ["ch.sock", "vsock.sock", "restore", "restore-source"] {
+            assert!(
+                matches!(fs::symlink_metadata(vm.dir.join(path)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            );
+        }
+        let record: VmRecord = storage::read_json(&vm.dir.join("vm.json"))?;
+        assert_eq!(record.state, VmState::Failed);
+        assert_eq!(record.error.as_deref(), Some("VM has no task image"));
+        assert_eq!(vm.journal.timings()?[0].op, "start");
+        let audit = fs::read_to_string(vm.dir.join("audit.jsonl"))?;
+        let event: Value = serde_json::from_str(audit.lines().last().unwrap())?;
+        assert_eq!(event["event"], "vm_start_failed");
+        assert_eq!(event["details"]["operation"], "start");
+        Ok(())
     }
 
     #[test]

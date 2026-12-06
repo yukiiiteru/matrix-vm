@@ -113,7 +113,9 @@ impl Daemon {
             storage::validate_name(&input.snapshot).map_err(|error| ApiError::new(400, error))?;
             let source = RestoreSource::load(&self.data.join("snapshots").join(&input.snapshot))
                 .map_err(|error| ApiError::new(400, error))?;
-            let (task, agent) = self.sandbox_images(&input.task, &input.agent)?;
+            let (task, agent) = self
+                .sandbox_images(&input.task, &input.agent)
+                .map_err(|error| ApiError::new(400, error))?;
             Ok((source, task, agent))
         })?;
         let mut record = starting_record(input.id, source.vcpus, source.mem_mib);
@@ -134,6 +136,7 @@ impl Daemon {
             spans,
             |vm, record, spans, tap_created| {
                 let stage = spans.measure("stage_restore_dir", || source.stage(&vm.dir))?;
+                self.create_rw_disk(vm, spans)?;
                 let (disks, task_serials) =
                     self.prepare_sandbox(vm, record, &task, &agent, spans, tap_created)?;
                 let ch = self.spawn_vmm(vm, record, spans)?;

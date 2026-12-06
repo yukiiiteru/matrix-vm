@@ -175,9 +175,9 @@ class Matrix:
         if snapshot:
             command = ("restore", "--snapshot", snapshot, "--task", task, "--agent", agent)
         elif task is None:
-            command = ("boot", "--template", *self.resources)
+            command = ("run", "--template", *self.resources)
         else:
-            command = ("boot", "--task", task, "--agent", agent, *self.resources)
+            command = ("run", "--task", task, "--agent", agent, *self.resources)
         owned = True
         try:
             try:

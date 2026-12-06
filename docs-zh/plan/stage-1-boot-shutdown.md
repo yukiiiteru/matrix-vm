@@ -86,8 +86,8 @@ Stage 1 聚焦于 **镜像管理 + 冷启动 + Exec + 关机 + 耗时遥测**。
 - `matrixvm image create-task <name> --from-dir <dir> [--base-layer <erofs>...] [--env K=V]... [--workdir <dir>]`
 - `matrixvm image create-agent <name> --from-dir <dir> [--bin-dir /opt/agent/bin] [--env K=V]...`
 - `matrixvm image list`
-- `matrixvm boot --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]`
-- `matrixvm boot --template [--vcpus 2] [--mem-mib 1024] [--name <id>]`
+- `matrixvm run --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]`
+- `matrixvm run --template [--vcpus 2] [--mem-mib 1024] [--name <id>]`
 - `matrixvm exec <vm-id> [--workdir <dir>] [--env K=V]... -- <cmd...>`
 - `matrixvm shutdown <vm-id>`
 - `matrixvm list` / `matrixvm status <vm-id> [--timings]`
@@ -97,7 +97,7 @@ Stage 1 聚焦于 **镜像管理 + 冷启动 + Exec + 关机 + 耗时遥测**。
 ## 验收标准
 - [ ] `cargo build --workspace` 编译通过无报错。
 - [ ] `matrixvm image create-task` 成功构建单层任务 EROFS 与双层堆叠任务 EROFS；`matrixvm image create-agent` 成功构建模拟 Agent EROFS。
-- [ ] `matrixvm boot --task <t> --agent <a>` 成功冷启动 VM，打印总耗时与逐函数耗时明细，状态转为 `Running`。
+- [ ] `matrixvm run --task <t> --agent <a>` 成功冷启动 VM，打印总耗时与逐函数耗时明细，状态转为 `Running`。
 - [ ] `matrixvm exec <id> -- which <agent-bin>` 解析为 `<agent_bin_dir>/<agent-bin>`，连续执行多次 `exec` 均成功（验证无 `ENOMEM` / `ECHILD` 问题且 `/proc` 仅显示沙箱内 PID），且在任务 rootfs 内运行模拟 Agent 成功。
 - [ ] 向 `/opt/agent` 写入文件会返回只读文件系统错误（`EROFS`）。
 - [ ] 向任务工作目录写入的文件在 `matrixvm shutdown <id>` 后依然**持久化保存**于宿主机 `vms/<id>/rw.ext4` 中（可通过 `debugfs` 或重新挂载验证）。

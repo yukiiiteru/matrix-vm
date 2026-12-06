@@ -39,8 +39,8 @@ enum Command {
         #[command(subcommand)]
         command: ImageCommand,
     },
-    /// Boot a sandbox or a diskless template VM.
-    Boot {
+    /// Create and start a new sandbox or diskless template VM
+    Run {
         #[arg(long, conflicts_with_all = ["task", "agent"])]
         template: bool,
         #[arg(long, required_unless_present = "template")]
@@ -95,6 +95,8 @@ enum Command {
     Bench(bench::Args),
     /// Shut down a VM and retain its writable disk.
     Shutdown { id: String },
+    /// Start a stopped VM and reattach its persistent writable disk
+    Start { name: String },
     /// Delete a VM and its local data, including its writable disk.
     #[command(visible_alias = "rm")]
     Remove {
@@ -149,7 +151,7 @@ fn main() -> Result<ExitCode> {
     };
     match cli.command {
         Command::Image { command } => client.image(command)?,
-        Command::Boot {
+        Command::Run {
             template,
             task,
             agent,
@@ -236,6 +238,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Bench(args) => return bench::run(&client, args),
         Command::Shutdown { id } => client.vm_action(&id, "shutdown")?,
+        Command::Start { name } => client.vm_action(&name, "start")?,
         Command::Remove { id, force } => {
             validate_name(&id)?;
             let query = if force { "?force=true" } else { "" };

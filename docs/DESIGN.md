@@ -83,8 +83,8 @@ matrixvm image create-agent <name> --from-dir <dir> [--bin-dir /opt/agent/bin] [
 matrixvm image list
 
 # Stage 1: Cold boot & shutdown
-matrixvm boot --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]
-matrixvm boot --template [--vcpus 2] [--mem-mib 1024] [--name <id>]   # Kernel + initramfs + vsock only (for S0)
+matrixvm run --task <name> --agent <name> [--vcpus 2] [--mem-mib 1024] [--name <id>]
+matrixvm run --template [--vcpus 2] [--mem-mib 1024] [--name <id>]   # Kernel + initramfs + vsock only (for S0)
 matrixvm exec <vm-id> [--workdir <dir>] [--env K=V]... -- <cmd...>
 matrixvm shutdown <vm-id>
 matrixvm list

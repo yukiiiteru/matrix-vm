@@ -50,7 +50,7 @@ done
 Create a diskless template at the size used for cold launches in the benchmark. The snapshot command pauses the template VM, which you can shut down once the snapshot is saved.
 
 ```sh
-sudo ./target/release/matrixvm boot --template --name template-s0 --vcpus 1 --mem-mib 256
+sudo ./target/release/matrixvm run --template --name template-s0 --vcpus 1 --mem-mib 256
 sudo ./target/release/matrixvm snapshot template-s0 --name base-s0
 sudo ./target/release/matrixvm shutdown template-s0
 

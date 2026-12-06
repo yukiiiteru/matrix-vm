@@ -72,7 +72,7 @@ Add `GuestRequest` variants:
     4. When `--mode compare`, prints a side-by-side comparison of `cold` vs `restore` under matching cache conditions and reports the measured speedup objectively.
 
 ## Acceptance Criteria
-- [ ] `matrixvm boot --template` → `matrixvm snapshot <id> --name base-s0` creates an immutable template snapshot (and rejects overwriting `base-s0` or restoring a non-template snapshot).
+- [ ] `matrixvm run --template` → `matrixvm snapshot <id> --name base-s0` creates an immutable template snapshot (and rejects overwriting `base-s0` or restoring a non-template snapshot).
 - [ ] `matrixvm restore --snapshot base-s0 --task <t> --agent <a>` launches a ready sandbox via PCI hotplug; guest netlink watcher automatically mounts hotplugged disks without manual intervention.
 - [ ] Launching **4+ restored VMs concurrently** from the same `base-s0` snapshot succeeds with:
   - Verified CoW file-backed memory mapping (`memory-ranges` mapped `MAP_PRIVATE` / shared pages in `/proc/<vmm-pid>/smaps`)
