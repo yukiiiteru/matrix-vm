@@ -1,10 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::CString,
+    fs::File,
     io::{self, Read, Write},
-    process::{Command, Stdio},
+    os::fd::OwnedFd,
+    process::{Child, Command, Stdio},
     ptr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +31,7 @@ pub struct ExecDefaults {
 }
 
 #[derive(Deserialize, Serialize)]
-struct ChildRequest {
+pub(crate) struct ChildRequest {
     cmd: Vec<String>,
     workdir: String,
     env: BTreeMap<String, String>,
@@ -33,7 +39,11 @@ struct ChildRequest {
 }
 
 impl ChildRequest {
-    fn prepare(request: ExecRequest, defaults: &ExecDefaults) -> Result<Self> {
+    pub(crate) fn prepare(
+        request: ExecRequest,
+        defaults: &ExecDefaults,
+        tty: bool,
+    ) -> Result<Self> {
         ensure!(
             request.cmd.first().is_some_and(|cmd| !cmd.is_empty()),
             "command is required"
@@ -60,6 +70,10 @@ impl ChildRequest {
             );
             env.insert(name.into(), value.into());
         }
+        if tty {
+            env.entry("TERM".into())
+                .or_insert_with(|| "xterm-256color".into());
+        }
         let path = format!("{}:{}", defaults.agent_bin_dir, env["PATH"]);
         env.insert("PATH".into(), path);
         Ok(Self {
@@ -73,7 +87,18 @@ impl ChildRequest {
 
 #[derive(Clone)]
 pub struct Reaper {
-    active_exec_pids: Arc<Mutex<HashMap<libc::pid_t, mpsc::Sender<libc::c_int>>>>,
+    active_exec_pids: Arc<Mutex<HashMap<libc::pid_t, Waiter>>>,
+}
+
+struct Waiter {
+    token: u64,
+    status: mpsc::Sender<libc::c_int>,
+}
+
+pub(crate) struct Spawned {
+    pub child: Child,
+    pub status: mpsc::Receiver<libc::c_int>,
+    pub token: u64,
 }
 
 impl Reaper {
@@ -105,7 +130,7 @@ impl Reaper {
                         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
                         if pid > 0 {
                             if let Some(waiter) = active.remove(&pid) {
-                                let _ = waiter.send(status);
+                                let _ = waiter.status.send(status);
                             }
                         } else if pid == 0
                             || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
@@ -118,23 +143,51 @@ impl Reaper {
         Ok(reaper)
     }
 
+    pub(crate) fn spawn(&self, command: &mut Command) -> Result<Spawned> {
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let (send, status) = mpsc::channel();
+        let mut active = self.active_exec_pids.lock().unwrap();
+        let child = command
+            .spawn()
+            .with_context(|| format!("spawn {command:?}"))?;
+        active.insert(
+            child.id() as libc::pid_t,
+            Waiter {
+                token,
+                status: send,
+            },
+        );
+        Ok(Spawned {
+            child,
+            status,
+            token,
+        })
+    }
+
+    pub(crate) fn hangup(&self, pid: libc::pid_t, token: u64) {
+        let active = self.active_exec_pids.lock().unwrap();
+        // Check the spawn token while holding the reaper lock to avoid signaling a reused PID.
+        if active.get(&pid).is_some_and(|waiter| waiter.token == token) {
+            unsafe { libc::kill(pid, libc::SIGHUP) };
+        }
+    }
+
     pub fn run(&self, request: ExecRequest, defaults: &ExecDefaults) -> Result<ExecResult> {
         let start = Instant::now();
-        let child_request = ChildRequest::prepare(request, defaults)?;
+        let child_request = ChildRequest::prepare(request, defaults, false)?;
         let input = serde_json::to_vec(&child_request)?;
-        let (sender, receiver) = mpsc::channel();
-        let mut child = {
-            let mut active = self.active_exec_pids.lock().unwrap();
-            let child = Command::new("/init")
+        let Spawned {
+            mut child,
+            status: receiver,
+            ..
+        } = self.spawn(
+            Command::new("/init")
                 .arg("--exec-child")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("spawn /init --exec-child")?;
-            active.insert(child.id() as libc::pid_t, sender);
-            child
-        };
+                .stderr(Stdio::piped()),
+        )?;
         let stdout = child.stdout.take().context("missing exec stdout pipe")?;
         let stderr = child.stderr.take().context("missing exec stderr pipe")?;
         let mut stdin = child.stdin.take().context("missing exec request pipe")?;
@@ -195,8 +248,18 @@ fn sigchld_mask() -> Result<libc::sigset_t> {
     Ok(signals)
 }
 
-pub fn exec_child() -> Result<i32> {
-    let request: ChildRequest = serde_json::from_reader(io::stdin().lock().take(16 * 1024 * 1024))?;
+static TTY_HANGUP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn hangup_handler(_: libc::c_int) {
+    TTY_HANGUP.store(true, Ordering::Relaxed);
+}
+
+pub fn exec_child(tty_request: Option<OwnedFd>) -> Result<i32> {
+    let tty = tty_request.is_some();
+    let request: ChildRequest = match tty_request {
+        Some(fd) => serde_json::from_reader(File::from(fd).take(16 * 1024 * 1024))?,
+        None => serde_json::from_reader(io::stdin().lock().take(16 * 1024 * 1024))?,
+    };
     let argv = request
         .cmd
         .iter()
@@ -226,20 +289,37 @@ pub fn exec_child() -> Result<i32> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status)).context("unblock SIGCHLD in helper");
     }
+    if tty {
+        // Install before fork so a disconnect can never strand the namespace child.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = hangup_handler as *const () as usize;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(libc::SIGHUP, &action, ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error()).context("handle TTY hangup");
+        }
+    }
     if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
         return Err(io::Error::last_os_error()).context("unshare mount and PID namespaces");
     }
-    let deadline = Instant::now() + Duration::from_secs(request.timeout_secs);
+    let deadline = (!tty).then(|| Instant::now() + Duration::from_secs(request.timeout_secs));
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => Err(io::Error::last_os_error()).context("fork sandbox PID 1"),
-        0 => enter_sandbox(&workdir, &pointers),
+        0 => enter_sandbox(&workdir, &pointers, tty),
         _ => supervise(pid, deadline),
     }
 }
 
-fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char]) -> ! {
+fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char], tty: bool) -> ! {
     unsafe {
+        if tty {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) != 0 {
+                libc::perror(c"open controlling terminal".as_ptr());
+                libc::_exit(126);
+            }
+        }
+
         if libc::mount(
             ptr::null(),
             c"/".as_ptr(),
@@ -281,7 +361,7 @@ fn enter_sandbox(workdir: &CString, argv: &[*const libc::c_char]) -> ! {
     }
 }
 
-fn supervise(pid: libc::pid_t, deadline: Instant) -> Result<i32> {
+fn supervise(pid: libc::pid_t, deadline: Option<Instant>) -> Result<i32> {
     let mut status = 0;
     loop {
         let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
@@ -294,20 +374,26 @@ fn supervise(pid: libc::pid_t, deadline: Instant) -> Result<i32> {
                 return Err(error).context("wait for sandbox PID 1");
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let interval = Duration::from_millis(10);
+        let remaining = deadline.map_or(interval, |time| {
+            time.saturating_duration_since(Instant::now())
+        });
+        if remaining.is_zero() || TTY_HANGUP.load(Ordering::Relaxed) {
             break;
         }
-        thread::sleep(remaining.min(Duration::from_millis(10)));
+        thread::sleep(remaining.min(interval));
     }
     if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error).context("kill timed-out sandbox PID 1");
+            return Err(error).context("kill sandbox PID 1");
         }
     }
     loop {
         if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            if deadline.is_none() {
+                return Ok(128 + libc::SIGHUP);
+            }
             // The caller can distinguish timeout from a command that exits with code 124.
             unsafe {
                 libc::signal(libc::SIGUSR1, libc::SIG_DFL);
@@ -317,12 +403,12 @@ fn supervise(pid: libc::pid_t, deadline: Instant) -> Result<i32> {
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error).context("reap timed-out sandbox PID 1");
+            return Err(error).context("reap sandbox PID 1");
         }
     }
 }
 
-fn decode_status(status: libc::c_int) -> i32 {
+pub(crate) fn decode_status(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {

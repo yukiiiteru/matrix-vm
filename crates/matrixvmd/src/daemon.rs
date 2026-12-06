@@ -1,4 +1,5 @@
 mod snapshots;
+mod tty;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -742,32 +743,12 @@ impl Daemon {
         let mut spans = SpanRecorder::new();
         let _exec = vm.exec_gate.read().unwrap();
         let record = vm.record();
-        if record.template {
-            return Err(ApiError::message(
-                409,
-                "template VMs cannot execute commands",
-            ));
-        }
-        if record.state != VmState::Running {
-            let message = if record.state == VmState::Paused {
-                "VM is paused"
-            } else {
-                "VM is not running"
-            };
-            return Err(ApiError::message(409, message));
-        }
-        if request.cmd.first().is_none_or(String::is_empty)
-            || request.cmd.iter().any(|arg| arg.contains('\0'))
-        {
-            return Err(ApiError::message(
-                400,
-                "a command with valid arguments is required",
-            ));
-        }
-        validate_env(&request.env)?;
-        if let Some(workdir) = &request.workdir {
-            validate_path(workdir)?;
-        }
+        validate_exec(
+            &record,
+            &request.cmd,
+            &request.env,
+            request.workdir.as_deref(),
+        )?;
         let secs = request.timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT);
         if !(1..=MAX_EXEC_TIMEOUT).contains(&secs) {
             return Err(ApiError::message(400, "timeout_secs must be in 1..=3600"));
@@ -1059,6 +1040,39 @@ fn remove_force(query: &str, request: &Request) -> ApiResult<bool> {
         return Err(ApiError::message(400, "conflicting force query and body"));
     }
     Ok(query_force.or(body_force).unwrap_or(false))
+}
+
+fn validate_exec(
+    record: &VmRecord,
+    cmd: &[String],
+    env: &[String],
+    workdir: Option<&str>,
+) -> ApiResult<()> {
+    if record.template {
+        return Err(ApiError::message(
+            409,
+            "template VMs cannot execute commands",
+        ));
+    }
+    if record.state != VmState::Running {
+        let message = if record.state == VmState::Paused {
+            "VM is paused"
+        } else {
+            "VM is not running"
+        };
+        return Err(ApiError::message(409, message));
+    }
+    if cmd.first().is_none_or(String::is_empty) || cmd.iter().any(|arg| arg.contains('\0')) {
+        return Err(ApiError::message(
+            400,
+            "a command with valid arguments is required",
+        ));
+    }
+    validate_env(env)?;
+    if let Some(workdir) = workdir {
+        validate_path(workdir)?;
+    }
+    Ok(())
 }
 
 fn starting_record(id: Option<String>, vcpus: u8, mem_mib: u64) -> VmRecord {

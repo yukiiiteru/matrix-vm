@@ -1,4 +1,5 @@
 mod bench;
+mod tty;
 
 use std::{
     path::{Path, PathBuf},
@@ -52,6 +53,10 @@ enum Command {
         name: Option<String>,
     },
     Exec {
+        #[arg(short, long, requires = "tty")]
+        interactive: bool,
+        #[arg(short, long, requires = "interactive")]
+        tty: bool,
         id: String,
         #[arg(long)]
         workdir: Option<String>,
@@ -156,6 +161,8 @@ fn main() -> Result<ExitCode> {
             client.vm_operation(&response)?;
         }
         Command::Exec {
+            interactive: _,
+            tty,
             id,
             workdir,
             env,
@@ -163,6 +170,9 @@ fn main() -> Result<ExitCode> {
             cmd,
         } => {
             validate_name(&id)?;
+            if tty {
+                return tty::run(client.socket, &id, cmd, env, workdir, timeout_secs);
+            }
             let input = ExecRequest {
                 cmd,
                 env,

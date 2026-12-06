@@ -3,6 +3,7 @@ mod hotplug;
 mod mounts;
 mod network;
 mod random;
+mod tty;
 
 use std::{
     fs::{self, File},
@@ -16,11 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use matrix_core::{
-    model::TimingSpan,
+    model::{ExecRequest, TimingSpan},
     telemetry::{guest_span, milliseconds},
-    vsock::{GUEST_PORT, GuestRequest, GuestResponse, read_frame, write_frame},
+    vsock::{GUEST_PORT, GuestRequest, GuestResponse, TtyFrame, read_frame, write_frame},
 };
 use serde_json::{Value, json};
 
@@ -29,8 +30,25 @@ use hotplug::BlockMounts;
 use mounts::SandboxMounts;
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--exec-child")) {
-        let code = match exec::exec_child() {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    let mode = mode.as_deref().and_then(|value| value.to_str());
+    if matches!(mode, Some("--exec-child" | "--exec-tty-child")) {
+        let result = (|| {
+            let fd = if mode == Some("--exec-tty-child") {
+                let arg = args.next().context("missing TTY request fd")?;
+                let fd: libc::c_int = arg.to_str().context("invalid TTY request fd")?.parse()?;
+                ensure!(
+                    fd >= 3 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+                    "invalid TTY request fd"
+                );
+                Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            } else {
+                None
+            };
+            exec::exec_child(fd)
+        })();
+        let code = match result {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("exec helper: {error:#}");
@@ -81,6 +99,15 @@ impl Drop for ActiveExec<'_> {
 }
 
 impl Agent {
+    fn begin_exec(&self) -> Result<(Arc<ExecDefaults>, ActiveExec<'_>)> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.stopping, "guest is shutting down");
+        ensure!(state.network_ready, "sandbox is not ready");
+        let defaults = state.defaults.clone().context("sandbox is not mounted")?;
+        state.active += 1;
+        Ok((defaults, ActiveExec(self)))
+    }
+
     fn handle(&self, request: GuestRequest) -> Result<(Vec<TimingSpan>, Value)> {
         let start = Instant::now();
         match request {
@@ -159,21 +186,14 @@ impl Agent {
                 ))
             }
             GuestRequest::Exec(request) => {
-                let defaults = {
-                    let mut state = self.state.lock().unwrap();
-                    ensure!(!state.stopping, "guest is shutting down");
-                    ensure!(state.network_ready, "sandbox is not ready");
-                    let defaults = state.defaults.clone().context("sandbox is not mounted")?;
-                    state.active += 1;
-                    defaults
-                };
-                let _active = ActiveExec(self);
+                let (defaults, _active) = self.begin_exec()?;
                 let result = self.reaper.run(request, &defaults)?;
                 Ok((
                     vec![guest_span("guest_exec", self.origin, start)],
                     serde_json::to_value(result)?,
                 ))
             }
+            GuestRequest::ExecTty { .. } => bail!("ExecTty requires a streaming connection"),
             GuestRequest::Shutdown => {
                 let mut state = self.state.lock().unwrap();
                 state.stopping = true;
@@ -198,6 +218,26 @@ impl Agent {
 
     fn serve_connection(&self, mut stream: File) -> Result<()> {
         let request = read_frame(&mut stream)?;
+        if let GuestRequest::ExecTty {
+            cmd,
+            env,
+            workdir,
+            cols,
+            rows,
+        } = request
+        {
+            return self.serve_tty(
+                &stream,
+                ExecRequest {
+                    cmd,
+                    env,
+                    workdir,
+                    timeout_secs: None,
+                },
+                cols,
+                rows,
+            );
+        }
         let response = match catch_unwind(AssertUnwindSafe(|| self.handle(request))) {
             Ok(Ok((spans, payload))) => GuestResponse::Ok { spans, payload },
             Ok(Err(error)) => GuestResponse::Err {
@@ -208,6 +248,37 @@ impl Agent {
             },
         };
         write_frame(&mut stream, &response)
+    }
+
+    fn serve_tty(&self, stream: &File, request: ExecRequest, cols: u16, rows: u16) -> Result<()> {
+        let prepared = (|| {
+            let (defaults, active) = self.begin_exec()?;
+            tty::set_write_timeout(stream)?;
+            let session = tty::Session::prepare(request, &defaults, cols, rows)?;
+            Ok::<_, anyhow::Error>((session, active))
+        })();
+        let (session, _active) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                return write_frame(
+                    stream,
+                    &GuestResponse::Err {
+                        message: format!("{error:#}"),
+                    },
+                );
+            }
+        };
+        write_frame(
+            stream,
+            &GuestResponse::Ok {
+                spans: Vec::new(),
+                payload: Value::Null,
+            },
+        )?;
+        match session.run(stream, &self.reaper) {
+            Ok(code) => TtyFrame::Exit(code).write(stream),
+            Err(error) => TtyFrame::Error(format!("{error:#}")).write(stream),
+        }
     }
 }
 

@@ -4,7 +4,8 @@ mod process;
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, BufReader},
+    net::Shutdown,
     os::{
         fd::AsRawFd,
         unix::{
@@ -70,15 +71,17 @@ fn main() -> Result<()> {
     install_signals()?;
     let daemon = Arc::new(Daemon::open(data, ch_bin)?);
     eprintln!("matrixvmd listening on {}", _socket.0.display());
-    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut workers: Vec<(thread::JoinHandle<()>, Arc<UnixStream>)> = Vec::new();
     let serve = loop {
         if STOP.load(Ordering::Relaxed) {
             break Ok(());
         }
-        workers.retain(|worker| !worker.is_finished());
+        workers.retain(|(worker, _)| !worker.is_finished());
         match listener.accept() {
             Ok((client, _)) => {
                 let daemon = Arc::clone(&daemon);
+                let client = Arc::new(client);
+                let socket = Arc::clone(&client);
                 match thread::Builder::new()
                     .name("matrixvmd-rpc".into())
                     .spawn(move || {
@@ -86,7 +89,7 @@ fn main() -> Result<()> {
                             eprintln!("HTTP connection: {error:#}");
                         }
                     }) {
-                    Ok(worker) => workers.push(worker),
+                    Ok(worker) => workers.push((worker, socket)),
                     Err(error) => eprintln!("start HTTP worker: {error}"),
                 }
             }
@@ -98,7 +101,10 @@ fn main() -> Result<()> {
         }
     };
     drop(listener);
-    for worker in workers {
+    for (_, socket) in &workers {
+        let _ = socket.shutdown(Shutdown::Read);
+    }
+    for (worker, _) in workers {
         let _ = worker.join();
     }
     daemon.shutdown_all();
@@ -108,8 +114,20 @@ fn main() -> Result<()> {
 fn serve_connection(daemon: &Daemon, stream: &UnixStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let response = match http::read_request(stream) {
-        Ok(request) => daemon.dispatch(request),
+    let mut reader = BufReader::new(stream);
+    let response = match http::read_buffered_request(&mut reader) {
+        Ok(request) => {
+            let path = request.target.split('?').next().unwrap_or_default();
+            if request.method == "POST"
+                && let Some(id) = path
+                    .strip_prefix("/v1/vms/")
+                    .and_then(|path| path.strip_suffix("/exec/tty"))
+                && !id.contains('/')
+            {
+                return daemon.exec_tty(id, &request, reader);
+            }
+            daemon.dispatch(request)
+        }
         Err(error) => http::Response::error(400, &format!("{error:#}")),
     };
     http::write_response(stream, &response)

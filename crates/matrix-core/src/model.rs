@@ -177,6 +177,16 @@ pub struct ExecRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct ExecTtyRequest {
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    pub workdir: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ExecResult {
     pub exit_code: i32,
     pub stdout: String,
