@@ -107,6 +107,13 @@ impl Vm {
         self.record.lock().unwrap().clone()
     }
 
+    fn status_with_timings(&self) -> Result<VmStatus> {
+        Ok(VmStatus {
+            vm: self.record(),
+            timings: Some(self.journal.timings()?),
+        })
+    }
+
     fn save(&self, mut record: VmRecord) -> Result<VmRecord> {
         record.updated_at = timestamp_ms();
         let mut current = self.record.lock().unwrap();
@@ -334,6 +341,62 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    pub fn overview(&self) -> Result<Value> {
+        let vms: Vec<_> = self.vms.read().unwrap().values().cloned().collect();
+        let (mut running, mut paused, mut stopped, mut transitioning, mut failed, mut templates) =
+            (0, 0, 0, 0, 0, 0);
+        let mut instances = Vec::with_capacity(vms.len());
+        for vm in vms {
+            let status = vm.status_with_timings()?;
+            match status.vm.state {
+                VmState::Running => running += 1,
+                VmState::Paused => paused += 1,
+                VmState::Stopped => stopped += 1,
+                VmState::Starting | VmState::Stopping => transitioning += 1,
+                VmState::Failed => failed += 1,
+            }
+            templates += usize::from(status.vm.template);
+            instances.push(status);
+        }
+        let images = storage::list_images(&self.data.join("images"))?;
+        let tasks: Vec<_> = images.tasks.into_iter().map(|image| image.name).collect();
+        let agents: Vec<_> = images.agents.into_iter().map(|image| image.name).collect();
+        let mut snapshots = Vec::new();
+        match fs::read_dir(self.data.join("snapshots")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if let Ok(name) = entry.file_name().into_string()
+                        && storage::validate_name(&name).is_ok()
+                        && entry.file_type()?.is_dir()
+                    {
+                        snapshots.push(name);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        snapshots.sort();
+        Ok(json!({
+            "generated_at_ms": timestamp_ms(),
+            "counts": {
+                "total": instances.len(), "running": running, "paused": paused,
+                "stopped": stopped, "transitioning": transitioning, "failed": failed,
+                "templates": templates,
+            },
+            "images": { "tasks": tasks, "agents": agents, "snapshots": snapshots },
+            "vms": instances,
+        }))
+    }
+
+    pub fn inspect_vm(&self, id: &str) -> Result<Option<VmStatus>> {
+        let Some(vm) = self.vms.read().unwrap().get(id).cloned() else {
+            return Ok(None);
+        };
+        vm.status_with_timings().map(Some)
     }
 
     pub fn dispatch(&self, request: Request) -> Response {
@@ -1249,22 +1312,22 @@ fn body<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct TestDaemon(Daemon);
+    pub(crate) struct TestDaemon(pub(crate) Arc<Daemon>);
 
     impl TestDaemon {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let data = std::env::temp_dir().join(format!("mvm-{}", storage::new_id()));
             fs::create_dir(&data).unwrap();
             fs::create_dir(data.join("vms")).unwrap();
-            Self(Daemon {
+            Self(Arc::new(Daemon {
                 data,
                 ch_bin: PathBuf::new(),
                 vms: RwLock::new(BTreeMap::new()),
                 net: Mutex::new(NetworkPool::default()),
-            })
+            }))
         }
 
         fn vm(&self, id: &str, state: VmState) -> Arc<Vm> {
@@ -1295,6 +1358,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.data);
         }
+    }
+
+    #[test]
+    fn overview_includes_counts_images_and_timing_history() -> Result<()> {
+        let daemon = TestDaemon::new();
+        let vm = daemon.vm("runner", VmState::Running);
+        let mut record = vm.record();
+        record.template = true;
+        record.snapshot = Some("base".into());
+        let record = vm.save(record)?;
+        let mut spans = SpanRecorder::new();
+        spans.measure("ch_vm_boot", || ());
+        vm.timing(&spans.finish("boot", &record));
+        for (id, state) in [
+            ("paused", VmState::Paused),
+            ("stopped", VmState::Stopped),
+            ("starting", VmState::Starting),
+            ("stopping", VmState::Stopping),
+            ("failed", VmState::Failed),
+        ] {
+            daemon.vm(id, state);
+        }
+        fs::create_dir_all(daemon.0.data.join("snapshots/base"))?;
+        fs::create_dir_all(daemon.0.data.join("snapshots/.tmp-base"))?;
+
+        let overview = daemon.0.overview()?;
+        assert!(overview["generated_at_ms"].as_u64().unwrap() > 0);
+        assert_eq!(
+            overview["counts"],
+            json!({
+                "total": 6, "running": 1, "paused": 1, "stopped": 1,
+                "transitioning": 2, "failed": 1, "templates": 1,
+            })
+        );
+        assert_eq!(
+            overview["images"],
+            json!({"tasks": [], "agents": [], "snapshots": ["base"]})
+        );
+        let instances = overview["vms"].as_array().unwrap();
+        let runner = instances.iter().find(|vm| vm["id"] == "runner").unwrap();
+        assert_eq!(runner["snapshot"], "base");
+        assert_eq!(runner["timings"][0]["spans"][0]["name"], "ch_vm_boot");
+        assert_eq!(
+            *runner,
+            serde_json::to_value(daemon.0.inspect_vm("runner")?.unwrap())?
+        );
+        let stopped = instances.iter().find(|vm| vm["id"] == "stopped").unwrap();
+        assert_eq!(stopped["timings"], json!([]));
+        Ok(())
     }
 
     #[test]

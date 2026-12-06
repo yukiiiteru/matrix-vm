@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Matrix-VM Live Dashboard</title>
+<style>
+  :root {
+    color-scheme: light;
+    font-family: system-ui, sans-serif;
+    color: #172337;
+    background: #f4f6fb;
+    --muted: #526278;
+    --line: #dde4ee;
+    --accent: #244bcc;
+    --storage: #ca8100;
+    --network: #007fa4;
+    --vmm: #4d54d8;
+    --hotplug: #a845a4;
+    --mounts: #008265;
+    --other: #66768e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 1500px; margin: auto; padding: 32px clamp(14px, 3vw, 44px); }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(24px, 3vw, 34px); letter-spacing: -.04em; }
+  h2 { font-size: 20px; letter-spacing: -.02em; }
+  h3 { font-size: 15px; }
+  .masthead, .live, .controls, .section-head, .below-table {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  .masthead, .section-head, .below-table { justify-content: space-between; }
+  .live { margin-top: 9px; color: var(--muted); font-size: 13px; }
+  .controls label { color: var(--muted); font-size: 13px; }
+  button, input, select { font: inherit; }
+  button, select, input {
+    color: inherit; background: white; border: 1px solid #cdd7e5; border-radius: 8px;
+    padding: 8px 11px; font-size: 13px;
+  }
+  button, select { cursor: pointer; }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  #refresh { background: var(--accent); color: white; border-color: var(--accent); font-weight: 650; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; border-radius: 99px;
+    padding: 4px 9px; font-size: 12px; font-weight: 650; white-space: nowrap;
+    background: #e9edf4; color: #495970;
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .running, .connected { background: #e0f4e9; color: #13603e; }
+  .paused, .reconnecting { background: #fff0d6; color: #795108; }
+  .starting, .stopping { background: #e9edff; color: #3b4db3; }
+  .failed { background: #fde7ea; color: #a42942; }
+  .metrics {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(94px, 1fr));
+    gap: 10px; margin: 24px 0 20px;
+  }
+  .metric, .panel { background: white; border: 1px solid var(--line); border-radius: 12px; }
+  .metric { padding: 13px; }
+  .metric dt { font-size: 12px; color: var(--muted); }
+  .metric dd { margin: 3px 0 0; font-size: 24px; font-weight: 690; font-variant-numeric: tabular-nums; }
+  .metric:first-child { border-color: #a7d7be; background: #edfaf2; }
+  .metric:first-child dd { color: #13603e; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 20px;
+    list-style: none; padding: 0; font-size: 13px; color: var(--muted);
+  }
+  .legend li { display: flex; align-items: center; gap: 7px; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .storage { background: var(--storage); }
+  .network { background: var(--network); }
+  .vmm { background: var(--vmm); }
+  .hotplug { background: var(--hotplug); }
+  .mounts { background: var(--mounts); }
+  .other { background: var(--other); }
+  .section-head, .below-table { padding: 14px 16px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 5px; }
+  .filters button { border-radius: 99px; border-color: transparent; padding: 5px 10px; }
+  .filters button:hover { background: #f2f5fa; }
+  .filters [aria-pressed="true"] { background: #e9efff; color: #2347b9; border-color: #c6d3ff; }
+  #search { width: min(100%, 230px); }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+  th, td { padding: 11px 13px; vertical-align: middle; border-top: 1px solid var(--line); }
+  th { background: #f7f9fc; color: var(--muted); font-size: 12px; font-weight: 650; white-space: nowrap; }
+  th:first-child, td:first-child { padding-left: 16px; }
+  #instances td:nth-child(7), .number { font-variant-numeric: tabular-nums; }
+  #instances tr { cursor: pointer; }
+  #instances tr:hover, #instances tr.selected { background: #f0f4ff; }
+  .vm-button {
+    border: 0; background: transparent; padding: 0; color: #2347b9;
+    text-align: left; font: 650 13px ui-monospace, monospace; overflow-wrap: anywhere;
+  }
+  .mono { font-family: ui-monospace, monospace; }
+  .subtle, .below-table { color: var(--muted); font-size: 12px; }
+  .subtle { margin-top: 3px; }
+  .timeline {
+    display: flex; height: 12px; min-width: 160px; border-radius: 4px;
+    overflow: hidden; background: #e9edf4;
+  }
+  .timeline span + span { box-shadow: inset 1px 0 0 #fff9; }
+  .empty { padding: 18px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+  #details { margin-top: 18px; }
+  .detail-body { padding: 0 16px 16px; }
+  .metadata { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px 18px; margin: 0 0 17px; }
+  .metadata dt { color: var(--muted); font-size: 12px; }
+  .metadata dd { margin: 3px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+  .wide { grid-column: 1 / -1; }
+  .history { margin-top: 17px; }
+  .operation { border: 1px solid var(--line); border-radius: 8px; margin-top: 8px; overflow: hidden; }
+  .operation h4 { font-size: 13px; margin: 0; padding: 10px 12px; }
+  .span-name { display: flex; align-items: center; gap: 8px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <div>
+      <h1>Matrix-VM Live Dashboard</h1>
+      <div class="live">
+        <span id="connection" class="badge reconnecting" role="status">Reconnecting</span>
+        <time id="updated">Awaiting first update</time>
+      </div>
+    </div>
+    <div class="controls">
+      <label for="interval">Polling interval</label>
+      <select id="interval">
+        <option value="500">0.5s</option>
+        <option value="1000" selected>1s</option>
+        <option value="2000">2s</option>
+        <option value="5000">5s</option>
+        <option value="0">Paused</option>
+      </select>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <dl class="metrics" aria-label="Instance and image counts">
+    <div class="metric"><dt>Running instances</dt><dd id="running">—</dd></div>
+    <div class="metric"><dt>Total instances</dt><dd id="total">—</dd></div>
+    <div class="metric"><dt>Paused</dt><dd id="paused">—</dd></div>
+    <div class="metric"><dt>Stopped</dt><dd id="stopped">—</dd></div>
+    <div class="metric"><dt>Failed</dt><dd id="failed">—</dd></div>
+    <div class="metric"><dt>Transitioning</dt><dd id="transitioning">—</dd></div>
+    <div class="metric"><dt>Tasks</dt><dd id="tasks">—</dd></div>
+    <div class="metric"><dt>Agents</dt><dd id="agents">—</dd></div>
+    <div class="metric"><dt>Snapshots</dt><dd id="snapshots">—</dd></div>
+  </dl>
+
+  <ul class="legend" aria-label="Timing phase colors">
+    <li><span class="swatch storage"></span>Storage &amp; Prep</li>
+    <li><span class="swatch network"></span>Networking</li>
+    <li><span class="swatch vmm"></span>VMM &amp; Restore</li>
+    <li><span class="swatch hotplug"></span>Hotplug &amp; Vsocks</li>
+    <li><span class="swatch mounts"></span>Guest Mounts</li>
+    <li><span class="swatch other"></span>Exec / Other</li>
+  </ul>
+
+  <section class="panel" aria-labelledby="instances-heading">
+    <div class="section-head">
+      <h2 id="instances-heading">Live Instances</h2>
+      <div class="filters" aria-label="Filter by state" role="group">
+        <button type="button" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-filter="Running" aria-pressed="false">Running</button>
+        <button type="button" data-filter="Paused" aria-pressed="false">Paused</button>
+        <button type="button" data-filter="Stopped" aria-pressed="false">Stopped</button>
+        <button type="button" data-filter="Failed" aria-pressed="false">Failed</button>
+        <button type="button" data-filter="templates" aria-pressed="false">Templates</button>
+      </div>
+      <input id="search" type="search" placeholder="Search VM, task, agent, IP" aria-label="Search by VM ID, task, agent or IP">
+    </div>
+    <div class="table-scroll">
+      <table aria-labelledby="instances-heading">
+        <thead><tr>
+          <th scope="col">VM</th><th scope="col">State</th><th scope="col">Task</th><th scope="col">Agent</th>
+          <th scope="col">Resources</th><th scope="col">IP / PID</th><th scope="col">Launch Total (ms)</th><th scope="col">Phase Breakdown</th>
+        </tr></thead>
+        <tbody id="instances"></tbody>
+      </table>
+    </div>
+    <p id="empty" class="empty">Waiting for instance data…</p>
+    <div class="below-table"><span id="visible-count"></span><span>Phase bars show host spans from the latest boot or restore.</span></div>
+  </section>
+  <section id="details" class="panel" aria-labelledby="detail-heading" hidden>
+    <div class="section-head">
+      <h2 id="detail-heading" tabindex="-1"></h2>
+      <button id="close-details" type="button">Close details</button>
+    </div>
+    <div id="detail-body" class="detail-body"></div>
+  </section>
+</main>
+<script>
+  'use strict';
+
+  const byId = id => document.getElementById(id);
+  const rows = new Map();
+  const filters = Array.from(document.querySelectorAll('[data-filter]'));
+  const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+  let overview;
+  let selectedId = null;
+  let detailSignature;
+  let stateFilter = 'all';
+  let timer;
+  let inFlight = false;
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function setText(node, text) {
+    const next = String(text ?? '—');
+    if (node.textContent !== next) node.textContent = next;
+  }
+
+  function phase(name) {
+    if (['hash_boot_assets', 'validate_restore', 'stage_restore_dir', 'prepare_rw_disk'].includes(name)) return 'storage';
+    if (['allocate_network', 'ch_hotplug_net', 'guest_configure_net', 'cleanup_network'].includes(name)) return 'network';
+    if (name.startsWith('vmm_') || name.startsWith('ch_vm_') || name === 'ch_api_ready' ||
+        name === 'ch_resume_for_shutdown' || name === 'ch_vmm_shutdown') return 'vmm';
+    if (name.startsWith('vsock_') || name === 'ch_hotplug_disks' || name === 'guest_reseed_rng') return 'hotplug';
+    if (name.startsWith('guest_mount_')) return 'mounts';
+    return 'other';
+  }
+
+  function formatMs(value) {
+    return Number.isFinite(value) ? numberFormat.format(value) : '—';
+  }
+
+  function addRow(vm) {
+    const row = element('tr');
+    const cells = Array.from({ length: 8 }, () => row.appendChild(element('td')));
+    const button = cells[0].appendChild(element('button', vm.id, 'vm-button'));
+    button.type = 'button';
+    button.setAttribute('aria-controls', 'details');
+    const template = cells[0].appendChild(element('div', 'Template', 'subtle'));
+    const badge = cells[1].appendChild(element('span'));
+    const ip = cells[5].appendChild(element('div', null, 'mono'));
+    const pid = cells[5].appendChild(element('div', null, 'subtle'));
+    row.addEventListener('click', () => {
+      selectVm(selectedId === vm.id ? null : vm.id);
+      if (selectedId !== null) byId('detail-heading').focus();
+    });
+    rows.set(vm.id, { row, cells, button, template, badge, ip, pid });
+    byId('instances').appendChild(row);
+  }
+
+  function updateTimeline(cell, spans) {
+    const signature = JSON.stringify(spans);
+    if (cell.dataset.spans === signature) return;
+    cell.dataset.spans = signature;
+    const positive = spans.filter(span => span.duration_ms > 0);
+    if (!positive.length) {
+      cell.textContent = '—';
+      return;
+    }
+    const bar = element('div', null, 'timeline');
+    bar.setAttribute('role', 'img');
+    const labels = spans.map(span => `${span.name}: ${span.duration_ms} ms`);
+    bar.setAttribute('aria-label', labels.join(', '));
+    const total = positive.reduce((sum, span) => sum + span.duration_ms, 0);
+    for (const span of positive) {
+      const segment = element('span', null, phase(span.name));
+      segment.style.width = `${span.duration_ms / total * 100}%`;
+      segment.title = `${span.name}: ${span.duration_ms} ms`;
+      bar.appendChild(segment);
+    }
+    cell.replaceChildren(bar);
+  }
+
+  function renderRows() {
+    if (!overview) return;
+    const vms = overview.vms;
+    const present = new Set(vms.map(vm => vm.id));
+    for (const [id, entry] of rows) {
+      if (!present.has(id)) {
+        entry.row.remove();
+        rows.delete(id);
+      }
+    }
+    const query = byId('search').value.trim().toLowerCase();
+    let visible = 0;
+    for (const vm of vms) {
+      if (!rows.has(vm.id)) addRow(vm);
+      const { row, cells, button, template, badge, ip, pid } = rows.get(vm.id);
+      const matchesState = stateFilter === 'all' ||
+        (stateFilter === 'templates' ? vm.template : vm.state === stateFilter);
+      const matchesSearch = [vm.id, vm.task, vm.agent, vm.ip].some(value => value?.toLowerCase().includes(query));
+      row.hidden = !(matchesState && matchesSearch);
+      if (!row.hidden) visible++;
+      const selected = vm.id === selectedId;
+      row.classList.toggle('selected', selected);
+      button.setAttribute('aria-expanded', selected);
+      badge.className = `badge ${vm.state.toLowerCase()}`;
+      setText(badge, vm.state);
+      template.hidden = !vm.template;
+      setText(cells[2], vm.task);
+      setText(cells[3], vm.agent);
+      setText(cells[4], `${vm.vcpus} vCPU / ${vm.mem_mib} MiB`);
+      setText(ip, vm.ip);
+      setText(pid, vm.pid == null ? null : `PID ${vm.pid}`);
+      const launch = vm.timings.findLast(timing => timing.op === 'boot' || timing.op === 'restore');
+      setText(cells[6], formatMs(launch?.total_ms));
+      cells[6].title = launch ? `${launch.op}: ${launch.total_ms} ms` : '';
+      updateTimeline(cells[7], launch?.spans.filter(span => span.source === 'host') ?? []);
+    }
+    byId('empty').hidden = visible > 0;
+    setText(byId('empty'), vms.length ? 'No instances match the current filters.' : 'No instances yet.');
+    setText(byId('visible-count'), `${visible} of ${vms.length} instances`);
+  }
+
+  function selectVm(id) {
+    selectedId = id;
+    renderRows();
+    renderDetails();
+  }
+
+  function appendMetadata(list, label, value, wide = false) {
+    const field = element('div', null, wide ? 'wide' : '');
+    field.append(element('dt', label), element('dd', value ?? '—'));
+    list.appendChild(field);
+  }
+
+  function renderOperation(timing) {
+    const operation = element('section', null, 'operation');
+    const heading = element('h4', `${timing.op} · ${formatMs(timing.total_ms)} ms`, 'number');
+    heading.title = `${timing.total_ms} ms`;
+    operation.appendChild(heading);
+    if (!timing.spans.length) return operation;
+    const scroll = operation.appendChild(element('div', null, 'table-scroll'));
+    const table = scroll.appendChild(element('table'));
+    table.setAttribute('aria-label', `${timing.op} timing spans`);
+    const header = table.createTHead().insertRow();
+    for (const label of ['Span', 'Clock', 'Offset (ms)', 'Duration (ms)']) {
+      const cell = element('th', label);
+      cell.scope = 'col';
+      header.appendChild(cell);
+    }
+    const body = table.createTBody();
+    for (const span of timing.spans) {
+      const row = body.insertRow();
+      const name = row.insertCell().appendChild(element('span', null, 'span-name'));
+      name.append(element('span', null, `swatch ${phase(span.name)}`), element('span', span.name, 'mono'));
+      const host = span.source === 'host';
+      row.insertCell().textContent = host ? 'Host monotonic' : (span.clock === 'guest_monotonic' ? 'Guest monotonic' : span.clock);
+      for (const value of [host ? span.start_ms : span.guest_offset_ms, span.duration_ms]) {
+        const cell = row.insertCell();
+        cell.className = 'number';
+        cell.textContent = formatMs(value);
+        cell.title = `${value} ms`;
+      }
+    }
+    return operation;
+  }
+
+  function renderDetails() {
+    byId('details').hidden = selectedId === null;
+    if (selectedId === null) return;
+    setText(byId('detail-heading'), selectedId);
+    const vm = overview?.vms.find(record => record.id === selectedId);
+    const signature = JSON.stringify(vm);
+    if (detailSignature === signature) return;
+    detailSignature = signature;
+    const body = byId('detail-body');
+    if (!vm) {
+      body.replaceChildren(element('p', 'This instance is no longer listed.'));
+      return;
+    }
+    const metadata = element('dl', null, 'metadata');
+    for (const [label, value] of [
+      ['ID', vm.id], ['State', vm.state], ['Template', vm.template ? 'Yes' : 'No'],
+      ['Task', vm.task], ['Agent', vm.agent], ['Snapshot', vm.snapshot],
+      ['vCPUs', vm.vcpus], ['Memory (MiB)', vm.mem_mib], ['IP', vm.ip], ['MAC', vm.mac], ['TAP', vm.tap], ['PID', vm.pid],
+      ['Created', new Date(vm.created_at).toLocaleString()], ['Updated', new Date(vm.updated_at).toLocaleString()]
+    ]) appendMetadata(metadata, label, value);
+    if (vm.error) appendMetadata(metadata, 'Error', vm.error, true);
+    const digests = element('dl', null, 'metadata mono');
+    for (const [label, value] of [
+      ['Kernel', vm.digests.kernel_sha256], ['Initramfs', vm.digests.initramfs_sha256],
+      ['Agent', vm.digests.agent_sha256], ['Snapshot', vm.digests.snapshot_sha256],
+      ...vm.digests.task_sha256s.map((digest, index) => [`Task layer ${index + 1}`, digest])
+    ]) appendMetadata(digests, label, value || '—', true);
+    const history = element('div', null, 'history');
+    history.appendChild(element('h3', 'Operation History'));
+    if (!vm.timings.length) history.appendChild(element('p', 'No operation timings recorded.', 'subtle'));
+    for (const timing of vm.timings.slice().reverse()) history.appendChild(renderOperation(timing));
+    body.replaceChildren(metadata, element('h3', 'SHA-256 Digests'), digests, history);
+  }
+
+  function renderOverview(data) {
+    overview = data;
+    for (const key of ['running', 'total', 'paused', 'stopped', 'failed', 'transitioning']) {
+      setText(byId(key), data.counts[key]);
+    }
+    for (const key of ['tasks', 'agents', 'snapshots']) setText(byId(key), data.images[key].length);
+    const date = new Date(data.generated_at_ms);
+    byId('updated').dateTime = date.toISOString();
+    setText(byId('updated'), `Updated ${date.toLocaleString()}`);
+    renderRows();
+    renderDetails();
+  }
+
+  function setConnected(connected) {
+    const status = byId('connection');
+    status.className = connected ? 'badge connected' : 'badge reconnecting';
+    setText(status, connected ? 'Connected' : 'Reconnecting');
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    const interval = Number(byId('interval').value);
+    if (interval && !inFlight) timer = setTimeout(refresh, interval);
+  }
+
+  async function refresh() {
+    if (inFlight) return;
+    clearTimeout(timer);
+    inFlight = true;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch('/api/overview', { cache: 'no-store', signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      renderOverview(await response.json());
+      setConnected(true);
+    } catch {
+      setConnected(false);
+      if (!overview) setText(byId('empty'), 'Unable to load instance data.');
+    } finally {
+      clearTimeout(deadline);
+      inFlight = false;
+      schedule();
+    }
+  }
+
+  for (const button of filters) {
+    button.addEventListener('click', () => {
+      stateFilter = button.dataset.filter;
+      for (const filter of filters) filter.setAttribute('aria-pressed', filter === button);
+      renderRows();
+    });
+  }
+  byId('search').addEventListener('input', renderRows);
+  byId('close-details').addEventListener('click', () => {
+    const trigger = rows.get(selectedId)?.button;
+    selectVm(null);
+    if (trigger && !trigger.closest('tr').hidden) trigger.focus();
+  });
+  byId('interval').addEventListener('change', schedule);
+  byId('refresh').addEventListener('click', refresh);
+  refresh();
+</script>
+</body>
+</html>

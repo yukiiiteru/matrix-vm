@@ -1,11 +1,12 @@
 mod daemon;
 mod process;
+mod web;
 
 use std::{
     ffi::{OsStr, c_int},
     fs::{self, File, OpenOptions},
     io::{self, BufReader},
-    net::Shutdown,
+    net::{Shutdown, SocketAddr},
     os::unix::{
         fs::FileTypeExt,
         net::{UnixListener, UnixStream},
@@ -43,6 +44,9 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, default_value = "cloud-hypervisor")]
     ch_bin: PathBuf,
+    /// Serve the read-only dashboard on this address.
+    #[arg(long, value_name = "SOCKET_ADDR")]
+    web_addr: Option<SocketAddr>,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -73,6 +77,13 @@ fn main() -> Result<()> {
 
     install_signals()?;
     let daemon = Arc::new(Daemon::open(data, ch_bin)?);
+    let web = if let Some(addr) = args.web_addr {
+        let (bound_addr, worker) = web::start(addr, Arc::clone(&daemon), &STOP)?;
+        eprintln!("matrixvmd web UI listening on http://{bound_addr}");
+        Some(worker)
+    } else {
+        None
+    };
     eprintln!("matrixvmd listening on {}", _socket.0.display());
     let mut workers: Vec<(thread::JoinHandle<()>, Arc<UnixStream>)> = Vec::new();
     let serve = loop {
@@ -104,11 +115,19 @@ fn main() -> Result<()> {
         }
     };
     drop(listener);
+    if web.is_some() {
+        STOP.store(true, Ordering::Relaxed);
+    }
     for (_, socket) in &workers {
         let _ = socket.shutdown(Shutdown::Read);
     }
     for (worker, _) in workers {
         let _ = worker.join();
+    }
+    if let Some(worker) = web
+        && worker.join().is_err()
+    {
+        eprintln!("matrixvmd web listener panicked");
     }
     daemon.shutdown_all();
     Ok(serve?)
