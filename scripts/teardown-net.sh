@@ -6,8 +6,8 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
-bridge=matrixbr0
-subnet=172.26.0.0/16
+bridge="${BRIDGE_NAME:-matrixbr0}"
+subnet="${SUBNET_CIDR:-172.26.0.0/16}"
 if ip link show dev "$bridge" >/dev/null 2>&1; then
     if [[ -z $(ip -o link show dev "$bridge" type bridge) ]]; then
         printf 'ERROR: %s exists and is not a bridge.\n' "$bridge" >&2

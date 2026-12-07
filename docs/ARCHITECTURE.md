@@ -44,7 +44,7 @@ flowchart TB
     end
 
     VMM -.->|virtio-blk-pci RO/RW| Guest
-    VMM -.->|virtio-net TAP| Guest
+    VMM -.->|virtio-net-pci TAP| Guest
 ```
 
 ---
@@ -63,9 +63,9 @@ flowchart TB
 
 ### 4.2 Guest Mount Topology
 
-Inside the microVM, devices are identified deterministically via their `virtio-blk` `serial` attribute (`/sys/block/vdX/serial`):
+Inside the microVM, devices are identified deterministically via their `virtio-blk-pci` `serial` attribute (`/sys/block/vdX/serial`):
 
-| `virtio-blk` Serial | Host Backing File | Mode | Guest Mountpoint |
+| `virtio-blk-pci` Serial | Host Backing File | Mode | Guest Mountpoint |
 |---|---|---|---|
 | `task-0` .. `task-(N-1)` | `layer_0.erofs` .. `layer_{N-1}.erofs` | RO | `/mnt/task/task-0` .. `/mnt/task/task-(N-1)` |
 | `agent` | `<agent>.erofs` | RO | `/opt/agent` |
@@ -114,7 +114,7 @@ stateDiagram-v2
 
 ### 5.1 Path A: Direct Cold Boot (Baseline & Template Creation)
 1. Control plane allocates VM ID, TAP interface + IP/MAC, and creates sparse `rw.ext4`.
-2. Launches VMM process and configures kernel, `initramfs`, `vsock`, TAP `virtio-net`, and attached `virtio-blk` devices (task EROFS layers, agent EROFS, `rw.ext4`).
+2. Launches VMM process and configures kernel, `initramfs`, `vsock`, TAP `virtio-net-pci`, and attached `virtio-blk-pci` devices (task EROFS layers, agent EROFS, `rw.ext4`).
 3. Boots VM; kernel executes the guest agent directly as PID 1 (`/init`).
 4. Host connects over `virtio-vsock`, instructs guest agent to mount/verify the sandbox rootfs, configures networking, and marks the VM `Running`.
 
@@ -161,7 +161,7 @@ Sandboxes require full outbound network access by default (e.g., agents calling 
 
 - **Host fabric:** A host bridge (e.g., `matrixbr0`, `172.26.0.1/16`) with IP forwarding and `MASQUERADE` NAT rules.
 - **Per-VM isolation:** Control plane allocates a unique `/16` IP address, deterministic MAC address, and host TAP device (`mtap-<short_id>`) attached to `matrixbr0` with Linux bridge port isolation enabled (`bridge link set dev mtap-<short_id> isolated on`) plus host `FORWARD` drop for `matrixbr0 -> matrixbr0` (with outbound forwarding scoped to the host uplink), blocking both direct L2 and host-routed L3 peer-to-peer traffic between concurrent sandboxes while preserving gateway and outbound internet access.
-- **No snapshot IP/MAC collisions:** Because `S0` is snapshotted with **no NIC attached**, each restored VM receives a brand-new `virtio-net` device via PCI hotplug (`vm.add-net`) and has its IP, default gateway, and `/etc/resolv.conf` applied by the guest agent—eliminating duplicate IP/MAC issues across concurrent clones.
+- **No snapshot IP/MAC collisions:** Because `S0` is snapshotted with **no NIC attached**, each restored VM receives a brand-new `virtio-net-pci` device via PCI hotplug (`vm.add-net`) and has its IP, default gateway, and `/etc/resolv.conf` applied by the guest agent—eliminating duplicate IP/MAC issues across concurrent clones.
 - **Loopback:** The guest brings up `lo` (`127.0.0.1`) and populates `/etc/hosts` so test suites binding localhost ports work reliably.
 
 ---

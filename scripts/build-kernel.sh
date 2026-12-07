@@ -7,11 +7,14 @@ if (( $# > 1 )); then
 fi
 
 assets="${1:-${DATA_DIR:-./data}}/assets"
+kernel_repo="${KERNEL_REPO:-https://github.com/cloud-hypervisor/linux.git}"
+kernel_branch="${KERNEL_BRANCH:-ch-7.2.8}"
+build_jobs="${BUILD_JOBS:-$(nproc)}"
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/matrix-vm-kernel.XXXXXX")
 image=
 trap 'rm -rf -- "$build_dir"; if [[ -n $image ]]; then rm -f -- "$image"; fi' EXIT
 
-git clone --depth 1 --branch ch-7.2.8 https://github.com/cloud-hypervisor/linux.git "$build_dir/linux"
+git clone --depth 1 --branch "$kernel_branch" "$kernel_repo" "$build_dir/linux"
 (
     cd -- "$build_dir/linux"
     make ch_defconfig
@@ -27,7 +30,7 @@ git clone --depth 1 --branch ch-7.2.8 https://github.com/cloud-hypervisor/linux.
         printf 'ERROR: CONFIG_EROFS_FS=y is missing after make olddefconfig.\n' >&2
         exit 1
     fi
-    KCFLAGS="${KCFLAGS:+$KCFLAGS }-Wa,-mx86-used-note=no" make -j "$(nproc)" bzImage
+    KCFLAGS="${KCFLAGS:+$KCFLAGS }-Wa,-mx86-used-note=no" make -j "$build_jobs" bzImage
 )
 
 mkdir -p -- "$assets"

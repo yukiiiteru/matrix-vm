@@ -17,14 +17,14 @@ List and verify **every** dependency below in `scripts/check-env.sh`:
 | **Virtualization** | `/dev/kvm` (RW access for user) | Hardware KVM acceleration |
 | **VMM** | `cloud-hypervisor` (`v55.0` static binary, `cap_net_admin+ep`) | MicroVM monitor (boot, pause/resume, snapshot/restore, PCI hotplug) |
 | **VMM CLI** | `ch-remote` (`v55.0` static binary) | Optional manual debugging of Cloud Hypervisor API socket |
-| **Rust Toolchain** | `rustc`, `cargo` + `x86_64-unknown-linux-musl` target | Build workspace + static `matrix-guest-agent` PID 1 binary |
+| **Rust Toolchain** | `rustup`, `rustc` ($\ge$ 1.88), `cargo` + `x86_64-unknown-linux-musl` target | Build workspace + static `matrix-guest-agent` PID 1 binary |
 | **Filesystem Tools** | `erofs-utils` (`mkfs.erofs`) | Build read-only EROFS task & agent images |
 | **Filesystem Tools** | `e2fsprogs` (`mkfs.ext4`, `debugfs`) | Format & inspect persistent sparse `rw.ext4` disks |
 | **Initramfs Tools** | `cpio`, `gzip` | Pack `<data-dir>/assets/initramfs.cpio.gz` |
-| **Networking** | `iproute2` (`ip`), `iptables` (or `nftables`) | Create `matrixbr0`, TAP devices, and NAT rules |
+| **Networking** | `iproute2` (`ip`), `iptables`, `libcap2-bin` (`setcap`) | Create `matrixbr0`, TAP devices, NAT rules, and VMM capabilities |
 | **Kernel Build** | `git`, `build-essential`, `flex`, `bison`, `bc`, `libelf-dev`, `libssl-dev` | Compile `cloud-hypervisor/linux` (`ch-7.2.8`) with `CONFIG_EROFS_FS=y` |
 | **Utilities** | `curl`, `jq` | Download assets / inspect JSON outputs |
-| **Optional (Debug/Fixtures)** | `busybox-static` | Lightweight minimal rootfs fixture & Stage 0 smoke-test initramfs |
+| **Fixtures** | `busybox-static` | Minimal rootfs fixture (`scripts/build-fixtures.sh`) |
 
 ### Reference Installation Commands (Ubuntu / Debian)
 
@@ -37,6 +37,7 @@ sudo apt-get update && sudo apt-get install -y \
   gzip \
   iproute2 \
   iptables \
+  libcap2-bin \
   git \
   build-essential \
   flex \

@@ -1,0 +1,198 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=1.5cm,top=1.35cm,bottom=1.35cm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{0F4C81}
+\definecolor{muted}{HTML}{475569}
+\definecolor{cBlueBg}{HTML}{EFF6FF}
+\definecolor{cBlueBd}{HTML}{3B82F6}
+\definecolor{cGreenBg}{HTML}{ECFDF5}
+\definecolor{cGreenBd}{HTML}{10B981}
+\definecolor{cAmberBg}{HTML}{FFFBEB}
+\definecolor{cAmberBd}{HTML}{F59E0B}
+\definecolor{cVioletBg}{HTML}{F5F3FF}
+\definecolor{cVioletBd}{HTML}{8B5CF6}
+\definecolor{cSlateBg}{HTML}{F8FAFC}
+\definecolor{cSlateBd}{HTML}{CBD5E1}
+
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection.}{0.5em}{}
+\titlespacing*{\section}{0pt}{7pt plus 1.5pt minus 1.5pt}{3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2.5pt}
+\setlist[itemize]{leftmargin=1.3em,itemsep=1.3pt,topsep=1.5pt,parsep=0pt}
+\captionsetup{font={small,color=muted},labelfont=bf,skip=4pt}
+\pagenumbering{arabic}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE\bfseries Matrix-VM: Template Snapshot Restore and Hotplugged EROFS for $T \times A$ Agent Sandboxes\par}
+  \vspace{3pt}
+  {\small\color{muted} Technical Memo \textperiodcentered\ Cloud Hypervisor MicroVM Runtime}
+\end{center}
+\vspace{-4pt}
+\noindent\rule{\linewidth}{0.6pt}
+\vspace{-2pt}
+
+\section{Abstract}
+
+Running $1{,}000$ tasks across $10$ AI agents ($10{,}000$ combinations) forces a sharp tradeoff: dynamically loading an agent into a task VM at startup is slow and duplicates files into every sandbox, while pre-baking $T \times A$ combined images explodes storage and rebuild costs. We present \textbf{Matrix-VM}, which restores a single universal template snapshot and hotplugs read-only task and agent layers at launch. On a real 5 SWE-bench Lite $\times$ 3 agent matrix, Matrix-VM cuts task-layer EROFS storage by \textbf{67\%} ($\sim$4.4 vs.\ $\sim$13.5\,GiB), eliminates \textbf{100\%} of the $\sim$0.8\,GiB/VM agent duplication ($\sim$7.6\,TiB avoided at 10,000 live VMs), and cuts concurrency-3 mean startup time by \textbf{97\%} (\textbf{$\sim$9.5\,s $\rightarrow$ 0.29\,s}, \textbf{32.9$\times$} faster; \textbf{2.9$\times$} faster than cold EROFS boot).
+
+\section{Technical Choices}
+
+\begin{table}[h!]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l l l l@{}}
+\toprule
+\textbf{Approach} & \textbf{1-Agent / 1-Task} & \textbf{Storage} & \textbf{Launch Path} & \textbf{Main Drawback} \\
+\midrule
+Dynamic loading & 1 archive / 1 layer & $O(T+A)$ + 7.64\,TiB dupes & Cold + unpack & Slow unpack; no cache sharing \\
+Pre-baked $T \times A$ & 1,000 / 10 rebuilds & $O(T \times A)$ images & Cold boot & Combinatorial build/storage \\
+Per-task snapshots & 1 EROFS / 1 snap. & $O(T)$ RAM + $O(A)$ & Task restore & Heavy snapshot footprint \\
+\textbf{Matrix-VM} & \textbf{1 EROFS / 1 layer} & \textbf{$O(T+A)$ + 1 snap.} & \textbf{CoW + hotplug} & Hermetic agents; PCI slots \\
+\bottomrule
+\end{tabular}
+\caption{Design comparison at $1{,}000 \times 10$ scale. Matrix-VM bounds build and storage to $O(T+A)$ with one universal snapshot.}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Cloud Hypervisor vs.\ Firecracker:} Cloud Hypervisor natively supports runtime PCI hotplug (block and network) and Copy-on-Write (CoW) snapshot restore. Firecracker lacks runtime PCI hotplug, forcing fixed placeholder slots or per-task snapshots.
+  \item \textbf{Template Restore vs.\ Cold Boot:} Restoring one diskless template snapshot ($O(1)$) via CoW removes per-launch Linux kernel boot without maintaining $O(T)$ or $O(T \times A)$ snapshots.
+  \item \textbf{Stacked Read-Only EROFS vs.\ Whole Images or Dynamic Loading:} Content-addressed task layers and hermetic agent images ($O(T+A)$) mount zero-copy and share host page cache—removing archive transfer, unpacking, and per-VM agent copies without pre-baking's $O(T \times A)$ rebuild explosion.
+  \item \textbf{Tradeoffs:} Agents must be hermetic (bundling runtime, libraries, and CA certs); deep OCI stacks consume one PCI slot per layer; cold host page cache still incurs first-read NVMe latency.
+\end{itemize}
+
+\section{System Architecture}
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  ctrl/.style={draw=accent!80!black, fill=cSlateBg, rounded corners=3pt, line width=0.8pt, align=center, minimum height=1.05cm, inner sep=4pt},
+  data/.style={draw=cSlateBd!90!black, fill=white, rounded corners=3pt, line width=0.75pt, align=center, minimum height=0.85cm, inner sep=4pt},
+  grp/.style={draw=muted!70, dashed, rounded corners=5pt, line width=0.8pt, inner sep=7pt},
+  arr/.style={-{Stealth[length=4.5pt,width=3.6pt]}, line width=0.85pt, draw=accent!85!black},
+  darr/.style={-{Stealth[length=4.2pt,width=3.4pt]}, line width=0.75pt, draw=muted, dashed},
+  badge/.style={circle, fill=accent, text=white, font=\tiny\bfseries\sffamily, inner sep=1.1pt}
+]
+  % Top row: Control Path (left -> right)
+  \node[ctrl, text width=2.2cm] (cli)
+    {\textbf{CLI Tool}\\{\scriptsize \texttt{matrixvm}}};
+
+  \node[ctrl, text width=2.7cm, right=1.2cm of cli] (daemon)
+    {\textbf{Host Daemon}\\{\scriptsize \texttt{matrixvmd}}};
+
+  \node[ctrl, fill=cGreenBg, draw=cGreenBd!85!black, text width=2.9cm, right=1.6cm of daemon] (ch)
+    {\textbf{Cloud Hypervisor}\\{\scriptsize Per-VM VMM}};
+
+  \node[ctrl, fill=cGreenBg, draw=cGreenBd!85!black, text width=2.8cm, right=1.35cm of ch] (ga)
+    {\textbf{Guest Agent}\\{\scriptsize PID 1 (vsock)}};
+
+  % Bottom row: Data / Storage Plane
+  \node[data, fill=cBlueBg, draw=cBlueBd!80!black, text width=2.55cm, below=1.0cm of cli, xshift=0.25cm] (erofs)
+    {\textbf{EROFS Store} {\scriptsize $O(T\!+\!A)$}\\{\scriptsize Task \& agent layers}};
+
+  \node[data, fill=cAmberBg, draw=cAmberBd!85!black, text width=2.75cm, right=0.45cm of erofs] (s0rw)
+    {\textbf{$S_0$ ($O(1)$) \& \texttt{rw.ext4}}\\{\scriptsize Template + sparse disk}};
+
+  \node[data, fill=white, draw=cGreenBd!75!black, text width=6.1cm, below=1.0cm of ch, xshift=1.95cm] (root)
+    {\textbf{Sandbox Root (OverlayFS) \& Workload}\\{\scriptsize Lower: RO task EROFS \;\textbar\; Upper: persistent \texttt{rw.ext4} \;\textbar\; RO agent mount}};
+
+  % MicroVM dashed boundary
+  \begin{scope}[on background layer]
+    \node[grp, fill=cSlateBg!60, fit=(ch)(ga)(root),
+          label={[font=\scriptsize\bfseries\sffamily, text=muted, anchor=south east, inner sep=2pt]north east:MicroVM Instance}] (vm) {};
+  \end{scope}
+
+  % Numbered control arrows
+  \draw[arr] (cli.east) -- node[badge, above=2pt] {1} node[below=1.5pt, font=\tiny\sffamily, text=muted] {HTTP/UDS} (daemon.west);
+  \draw[arr] (daemon.south) -- node[badge, right=2pt] {2} node[left=2pt, font=\tiny\sffamily, text=muted] {Clone disk} (daemon.south |- s0rw.north);
+  \draw[arr] ([yshift=6pt]daemon.east) -- node[badge, above=2pt] {3} node[below=1pt, font=\tiny\sffamily, text=muted] {Restore + hotplug} ([yshift=6pt]ch.west);
+  \draw[arr] (ch.east) -- node[badge, above=2pt] {4} node[below=1.5pt, font=\tiny\sffamily, text=muted] {vsock RPC} (ga.west);
+  \draw[arr] (ga.south) -- node[badge, right=2pt] {5} node[left=2pt, font=\tiny\sffamily, text=muted] {Mount \& exec} (ga.south |- root.north);
+
+  % Clean non-crossing orthogonal storage-to-VMM attachment arrows
+  \coordinate (bus) at ([xshift=0.55cm]s0rw.east);
+  \draw[darr] (s0rw.east) -- (bus) |- ([yshift=-11pt]ch.west);
+  \draw[darr] (erofs.south) -- ++(0,-0.24) -| (bus) |- ([yshift=-11pt]ch.west);
+  \node[font=\tiny\sffamily, text=muted, anchor=north] at ([xshift=-0.2cm,yshift=-0.36cm]s0rw.south) {Attach CoW RAM + hotplug RO/RW block devices};
+\end{tikzpicture}
+\caption{System architecture separating the control path (top, steps 1--5) from the immutable/writable storage plane (bottom).}
+\end{figure}
+
+\textbf{Core Components:}
+\begin{itemize}
+  \item \textbf{CLI (\texttt{matrixvm}):} User and benchmark client issuing lifecycle, exec, and interactive PTY requests.
+  \item \textbf{Host Daemon (\texttt{matrixvmd}):} Manages images, snapshots, isolated host networking, writable disks, and audit logs.
+  \item \textbf{Storage Plane:} Content-addressed task/agent EROFS images ($O(T+A)$), one template snapshot ($S_0$), and per-VM sparse \texttt{rw.ext4}.
+  \item \textbf{Cloud Hypervisor \& Guest Agent:} Per-VM hypervisor performing CoW restore and PCI hotplug; static PID-1 guest agent handling mounts, networking, and isolated workload execution.
+\end{itemize}
+
+\textbf{Instance Launch Sequence:}
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=1.5pt,parsep=0pt]
+  \item \textbf{Request:} CLI sends a restore request ($S_0$, task, agent) to the host daemon over HTTP/UDS.
+  \item \textbf{Prepare:} Daemon clones a sparse writable disk and allocates an isolated host network interface.
+  \item \textbf{Restore \& Hotplug:} Daemon spawns Cloud Hypervisor, CoW-restores $S_0$, and hotplugs task/agent EROFS, \texttt{rw.ext4}, and NIC.
+  \item \textbf{Configure:} Daemon invokes the PID-1 guest agent over vsock to reseed RNG, mount OverlayFS + RO agent, and bring up networking.
+  \item \textbf{Execute:} Sandbox is ready for command or PTY execution; writes persist in \texttt{rw.ext4} across shutdown and restart.
+\end{enumerate}
+
+\section{Test Data}
+
+\begin{itemize}
+  \item \textbf{Testbed:} 24-core x86\_64 Linux 7.3 host, 30\,GiB RAM, NVMe SSD, Cloud Hypervisor v55.0, warm host page cache.
+  \item \textbf{Workload, Storage \& Change Cost:} 5 SWE-bench Lite tasks (11 layers each; 21 unique across 55 refs) $\times$ 3 harnesses (\texttt{codex-cli} $\sim$0.28\,GiB / 0.35\,s; \texttt{claude-code} $\sim$1.0\,GiB / 1.17\,s; \texttt{deepseek-harness} $\sim$1.1\,GiB / 2.63\,s) = 15 VMs (2\,vCPU, 1\,GiB). On-disk EROFS totals \textbf{4.40\,GiB unique} vs.\ \textbf{13.46\,GiB naive} (host layers; $1 - 4.40/13.46 = \mathbf{67.3\%}$ saved). Rebuilding 1 harness takes \textbf{0.35--2.63\,s} (\texttt{report.json}); converting 1 task delta layer (75--593\,MiB EROFS) takes \textbf{0.48--3.20\,s} (host timing; registration currently re-hashes base layers).
+  \item \textbf{Methodology \& Scope:} Launch latency ends at VM readiness; throughput counts completed VMs/s including verification (agent CLI + Python import) and teardown (\texttt{bench-report.py}). The baseline unpacks the agent over local HTTP via Python \texttt{tarfile} (avoiding a GNU \texttt{tar} OverlayFS bug) plus \texttt{chmod} and \texttt{du}; cold-EROFS $\rightarrow$ restore ($839/288 = \mathbf{2.91\times}$ at \texttt{c=3}; $1{,}358/456 = \mathbf{2.98\times}$ at \texttt{c=15}) isolates snapshot+hotplug independently. MicroVMs, tasks, and harnesses are real; offline fixtures are synthetic, full trajectories are out of scope, and fleet scheduling is proposed. All modes passed \textbf{15/15}.
+\end{itemize}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}l r r r r r r@{}}
+\toprule
+\textbf{Mode} & \textbf{Conc.} & \textbf{Mean (ms)} & \textbf{p50 (ms)} & \textbf{p95 (ms)} & \textbf{Throughput} & \textbf{Per-VM Dup} \\
+\midrule
+Dynamic loading & 3 & 9,478.3 & 5,776.2 & 20,672.0 & 0.24\,/s & 800.6\,MiB \\
+Cold boot + EROFS & 3 & 839.1 & 838.0 & 861.6 & 2.49\,/s & 0\,B \\
+\textbf{Restore + hotplug} & \textbf{3} & \textbf{288.2} & \textbf{291.0} & \textbf{314.6} & \textbf{3.58\,/s} & \textbf{0\,B} \\
+\midrule
+Dynamic loading (stress) & 15 & 13,038.2 & 9,524.6 & 25,498.5 & 0.57\,/s & 800.6\,MiB \\
+Cold boot + EROFS (stress) & 15 & 1,357.8 & 1,374.6 & 1,548.4 & 6.71\,/s & 0\,B \\
+\textbf{Restore + hotplug (stress)} & \textbf{15} & \textbf{455.5} & \textbf{459.9} & \textbf{481.0} & \textbf{9.84\,/s} & \textbf{0\,B} \\
+\bottomrule
+\end{tabular}
+\caption{End-to-end 3-way launch benchmark on 5 SWE-bench Lite $\times$ 3 real agent harnesses (15 VMs per run, 0 failures).}
+\end{table}
+
+\textbf{Dominant Stages \& Formulas (\texttt{c=3} means from \texttt{report.json}):}
+\begin{itemize}
+  \item \textbf{Dynamic loading:} Transfer/unpack takes \textbf{8,630\,ms} ($8{,}630/9{,}478 = \mathbf{91.0\%}$) vs.\ 849\,ms boot; scaled to 10k live VMs, per-VM duplication is $800.6\,\mathrm{MiB}\times 10{,}000/1024^2 = \mathbf{7.64\,\mathrm{TiB}}$. At \texttt{c=15}, total p95 reaches \textbf{25.5\,s} (24.0\,s load p95).
+  \item \textbf{Cold boot + EROFS:} Waiting for kernel boot and vsock readiness takes \textbf{720\,ms} ($720/839 = \mathbf{85.8\%}$).
+  \item \textbf{Restore + hotplug:} Mounting 13 hotplugged devices takes \textbf{185\,ms} ($185/288 = \mathbf{64.2\%}$), vs.\ network (\textbf{14\,ms}), CoW restore (\textbf{7\,ms}), and hotplug (\textbf{6\,ms}); overall speedup is $9{,}478/288 = \mathbf{32.9\times}$ ($97.0\%$ cut) vs.\ baseline and $839/288 = \mathbf{2.91\times}$ vs.\ cold EROFS. On 1-layer 256\,MiB fixtures, restore is \textbf{150\,ms} ($689/150 = \mathbf{4.6\times}$ over cold boot).
+\end{itemize}
+
+\section{Potential Bottlenecks}
+
+\begin{itemize}
+  \item \textbf{Host RAM (first concurrency limit):} Batched runs can execute 10,000 combinations on one host, but for \emph{simultaneous} active 1\,GiB guests on a 30\,GiB machine, physical RAM saturates first once guests touch most of their allocation, evicting shared EROFS page cache.
+  \item \textbf{Per-VM PCI slot limit (first per-VM limit):} Even at low concurrency, Cloud Hypervisor's single PCI bus limits hotplugged devices ($\sim$25--30 slots), capping deep OCI layer stacks and adding linear mount latency.
+  \item \textbf{Cold NVMe IOPS \& single-host limits:} Uncached EROFS reads and heavy guest builds contend for local SSD bandwidth; at thousands of VMs, a single \texttt{/16} subnet (65,534 IPs), host bridge/conntrack tables, and one daemon process become control-plane bottlenecks.
+\end{itemize}
+
+\section{Future Outlook}
+
+Because the daemon is already an HTTP node agent over immutable, content-addressed artifacts, scaling beyond a single host adds three outer components without rewriting the microVM runtime: a stateless \textbf{task-affinity scheduler} (consistent-hashing by task or base-layer identity so all 10 agents share warm EROFS page cache on the same worker), a \textbf{shared object store with local NVMe LRU caches} (squashing $>$8-layer OCI stacks into 2--4 EROFS bands), and \textbf{portable state/telemetry sync} (uploading sparse writable disk deltas and audit/timing logs on shutdown or pause for cross-node resume and fleet governance).
+
+\end{document}

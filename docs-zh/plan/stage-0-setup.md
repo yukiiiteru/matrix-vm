@@ -17,14 +17,14 @@
 | **虚拟化** | `/dev/kvm`（当前用户具备读写权限） | KVM 硬件虚拟化加速 |
 | **VMM** | `cloud-hypervisor`（`v55.0` 静态二进制，`cap_net_admin+ep`） | MicroVM 监控器（启动、暂停/恢复、快照/恢复、PCI 热插拔） |
 | **VMM CLI** | `ch-remote`（`v55.0` 静态二进制） | 可选，用于手动调试 Cloud Hypervisor API Socket |
-| **Rust 工具链** | `rustc`、`cargo` + `x86_64-unknown-linux-musl` 编译目标 | 编译工作区与静态 `matrix-guest-agent` PID 1 二进制 |
+| **Rust 工具链** | `rustup`、`rustc`（$\ge$ 1.88）、`cargo` + `x86_64-unknown-linux-musl` 编译目标 | 编译工作区与静态 `matrix-guest-agent` PID 1 二进制 |
 | **文件系统工具** | `erofs-utils`（`mkfs.erofs`） | 构建只读 EROFS 任务与 Agent 镜像 |
 | **文件系统工具** | `e2fsprogs`（`mkfs.ext4`、`debugfs`） | 格式化并检查持久化稀疏 `rw.ext4` 磁盘 |
 | **Initramfs 工具** | `cpio`、`gzip` | 打包 `<data-dir>/assets/initramfs.cpio.gz` |
-| **网络工具** | `iproute2`（`ip`）、`iptables`（或 `nftables`） | 创建 `matrixbr0`、TAP 设备及 NAT 规则 |
+| **网络工具** | `iproute2`（`ip`）、`iptables`、`libcap2-bin`（`setcap`） | 创建 `matrixbr0`、TAP 设备、NAT 规则及 VMM 权限 |
 | **内核编译依赖** | `git`、`build-essential`、`flex`、`bison`、`bc`、`libelf-dev`、`libssl-dev` | 编译开启 `CONFIG_EROFS_FS=y` 的 `cloud-hypervisor/linux`（`ch-7.2.8`）内核 |
 | **常用工具** | `curl`、`jq` | 下载资产与查看 JSON 输出 |
-| **可选（调试/夹具）** | `busybox-static` | 极简 rootfs 测试夹具及 Stage 0 冒烟验证用 initramfs |
+| **测试夹具** | `busybox-static` | 极简 rootfs 测试夹具（`scripts/build-fixtures.sh`） |
 
 ### 参考安装命令（Ubuntu / Debian）
 
@@ -37,6 +37,7 @@ sudo apt-get update && sudo apt-get install -y \
   gzip \
   iproute2 \
   iptables \
+  libcap2-bin \
   git \
   build-essential \
   flex \

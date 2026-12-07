@@ -11,7 +11,7 @@
 | 评估维度 | Cloud Hypervisor（已选） | Firecracker |
 |---|---|---|
 | 运行时 `virtio-blk-pci` 热插拔 | **支持**（`PUT /api/v1/vm.add-disk`） | **不支持**（采用 `virtio-mmio`，设备槽位固定） |
-| 运行时 `virtio-net` 热插拔 | **支持**（`PUT /api/v1/vm.add-net`） | **不支持** |
+| 运行时 `virtio-net-pci` 热插拔 | **支持**（`PUT /api/v1/vm.add-net`） | **不支持** |
 | 完整生命周期 API（`boot`、`shutdown`、`pause`、`resume`、`snapshot`、`restore`） | **支持** | **支持** |
 | `virtio-vsock` | **支持** | **支持** |
 | 快照内存共享 | `MAP_PRIVATE` CoW + 支持按需加载/预加载 | `MAP_PRIVATE` CoW + UFFD |
@@ -57,7 +57,7 @@
 
 ## ADR-05：选择单一通用模板快照 + PCI 热插拔，而非每任务快照或占位盘替换
 
-**决策：** 采用 **1 份通用模板快照（`S0`）+ 运行时 `virtio-blk-pci` 与 `virtio-net` 热插拔**作为主快速路径。
+**决策：** 采用 **1 份通用模板快照（`S0`）+ 运行时 `virtio-blk-pci` 与 `virtio-net-pci` 热插拔**作为主快速路径。
 
 | 方案 | 存储复杂度 | 内核/VMM 复杂度 | 权衡分析 |
 |---|---|---|---|
@@ -85,14 +85,14 @@
 
 ---
 
-## ADR-07：快照恢复时热插拔 `virtio-net`，而非预挂载网卡 + 宿主机 Netns NAT
+## ADR-07：快照恢复时热插拔 `virtio-net-pci`，而非预挂载网卡 + 宿主机 Netns NAT
 
 **决策：** 默认通过宿主机网桥 + 每 VM 独立 TAP 设备 + NAT 提供完整联网能力；在 Stage 3 快照恢复路径中，在 `vm.resume` 之后通过 **`vm.add-net`** 动态热插拔网卡。
 
 **选择理由：**
 - 真实 AI Agent 调用 LLM API 需要默认具备完整的出站网络访问能力。
 - 如果将网卡固化在模板快照 `S0` 中，所有恢复出来的克隆 VM 会拥有相同的 MAC/IP 并在网桥上冲突。
-- 在 `vm.resume` 后热插拔 `virtio-net`（与 `vm.add-disk` 保持一致），无需复杂的宿主机多网络命名空间 NAT 编排，即可为每台恢复出来的 VM 分配干净、唯一的 TAP、MAC 与 IP。
+- 在 `vm.resume` 后热插拔 `virtio-net-pci`（与 `vm.add-disk` 保持一致），无需复杂的宿主机多网络命名空间 NAT 编排，即可为每台恢复出来的 VM 分配干净、唯一的 TAP、MAC 与 IP。
 
 ---
 

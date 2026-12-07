@@ -80,12 +80,16 @@ gcc -static -Os -Wall -Wextra -o "$work_dir/init" "$work_dir/init.c"
 "$script_dir/build-initramfs.sh" "$work_dir/init" "$work_dir/initramfs.cpio.gz"
 
 serial_log="$work_dir/serial.log"
+ch_bin="${CH_BIN:-cloud-hypervisor}"
+smoke_timeout="${SMOKE_TIMEOUT:-60s}"
+smoke_vcpus="${SMOKE_VCPUS:-1}"
+smoke_mem="${SMOKE_MEM:-256M}"
 status=0
-timeout --kill-after=5s 60s cloud-hypervisor \
+timeout --kill-after=5s "$smoke_timeout" "$ch_bin" \
     --kernel "$kernel" \
     --initramfs "$work_dir/initramfs.cpio.gz" \
     --cmdline 'console=ttyS0 rdinit=/init' \
-    --cpus boot=1 --memory size=256M \
+    --cpus "boot=$smoke_vcpus" --memory "size=$smoke_mem" \
     --serial "file=$serial_log" --console off \
     --guest-shutdown-action exit-vmm || status=$?
 

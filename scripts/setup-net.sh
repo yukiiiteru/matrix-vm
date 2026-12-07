@@ -6,10 +6,14 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
-bridge=matrixbr0
-subnet=172.26.0.0/16
-routes=$(ip -4 -o route show default)
-uplink=$(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' <<< "$routes")
+bridge="${BRIDGE_NAME:-matrixbr0}"
+subnet="${SUBNET_CIDR:-172.26.0.0/16}"
+gateway="${GATEWAY_CIDR:-172.26.0.1/16}"
+uplink="${UPLINK_DEV:-}"
+if [[ -z $uplink ]]; then
+    routes=$(ip -4 -o route show default)
+    uplink=$(awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' <<< "$routes")
+fi
 if [[ -z $uplink || $uplink == "$bridge" ]]; then
     printf 'ERROR: Cannot find an IPv4 default uplink for %s.\n' "$bridge" >&2
     exit 1
@@ -21,7 +25,7 @@ elif [[ -z $(ip -o link show dev "$bridge" type bridge) ]]; then
     printf 'ERROR: %s already exists and is not a bridge.\n' "$bridge" >&2
     exit 1
 fi
-ip -4 addr replace 172.26.0.1/16 dev "$bridge"
+ip -4 addr replace "$gateway" dev "$bridge"
 ip link set dev "$bridge" up
 
 # Dedicated chains let setup replace stale uplink rules and teardown work without a default route.

@@ -44,7 +44,7 @@ flowchart TB
     end
 
     VMM -.->|virtio-blk-pci RO/RW| Guest
-    VMM -.->|virtio-net TAP| Guest
+    VMM -.->|virtio-net-pci TAP| Guest
 ```
 
 ---
@@ -63,9 +63,9 @@ flowchart TB
 
 ### 4.2 客户机挂载拓扑
 
-在 microVM 内部，块设备通过 `virtio-blk` 的 `serial` 属性（`/sys/block/vdX/serial`）进行确定性识别：
+在 microVM 内部，块设备通过 `virtio-blk-pci` 的 `serial` 属性（`/sys/block/vdX/serial`）进行确定性识别：
 
-| `virtio-blk` Serial | 宿主机后端文件 | 模式 | 客户机挂载点 |
+| `virtio-blk-pci` Serial | 宿主机后端文件 | 模式 | 客户机挂载点 |
 |---|---|---|---|
 | `task-0` .. `task-(N-1)` | `layer_0.erofs` .. `layer_{N-1}.erofs` | RO | `/mnt/task/task-0` .. `/mnt/task/task-(N-1)` |
 | `agent` | `<agent>.erofs` | RO | `/opt/agent` |
@@ -114,7 +114,7 @@ stateDiagram-v2
 
 ### 5.1 路径 A：直接冷启动（基线对比 & 模板构建）
 1. 控制面分配 VM ID、TAP 网卡 + IP/MAC，并创建稀疏的 `rw.ext4`。
-2. 启动 VMM 进程，配置内核、`initramfs`、`vsock`、TAP `virtio-net` 以及挂载的 `virtio-blk` 设备（任务 EROFS 层、Agent EROFS、`rw.ext4`）。
+2. 启动 VMM 进程，配置内核、`initramfs`、`vsock`、TAP `virtio-net-pci` 以及挂载的 `virtio-blk-pci` 设备（任务 EROFS 层、Agent EROFS、`rw.ext4`）。
 3. 启动 VM；内核直接以 PID 1（`/init`）执行 Guest Agent。
 4. 宿主机通过 `virtio-vsock` 连接 Guest Agent，先触发沙箱 rootfs 挂载与校验，再配置网络，随后将 VM 标记为 `Running`。
 
@@ -161,7 +161,7 @@ sequenceDiagram
 
 - **宿主机网络平面：** 创建宿主机网桥（如 `matrixbr0`，`172.26.0.1/16`），开启 IPv4 转发和 `MASQUERADE` NAT 规则。
 - **每 VM 独立配置：** 控制面为每个 VM 分配唯一的 `/16` IP、确定性 MAC 地址以及挂载到 `matrixbr0` 的宿主机 TAP 设备（`mtap-<short_id>`），并在网桥端口上启用隔离（`bridge link set dev mtap-<short_id> isolated on`），同时配合宿主机 `FORWARD` 丢弃 `matrixbr0 -> matrixbr0`（并将出站放行限定在宿主机上联口），同时阻断并发沙箱之间的 L2 直连与经宿主机路由的 L3 东西向互通，并保留网关与出站互联网访问。
-- **彻底避免快照恢复的 IP/MAC 冲突：** 由于 `S0` 在制作快照时**不挂载任何网卡**，每个从快照恢复的 VM 都会通过 PCI 热插拔（`vm.add-net`）获得一块全新的 `virtio-net` 网卡，再由 Guest Agent 配置其唯一 IP、默认网关和 `/etc/resolv.conf`，避免并发克隆体之间的网络地址冲突。
+- **彻底避免快照恢复的 IP/MAC 冲突：** 由于 `S0` 在制作快照时**不挂载任何网卡**，每个从快照恢复的 VM 都会通过 PCI 热插拔（`vm.add-net`）获得一块全新的 `virtio-net-pci` 网卡，再由 Guest Agent 配置其唯一 IP、默认网关和 `/etc/resolv.conf`，避免并发克隆体之间的网络地址冲突。
 - **回环网络（Loopback）：** 客户机启用 `lo`（`127.0.0.1`）并写入 `/etc/hosts`，确保依赖本地端口绑定的测试套件正常工作。
 
 ---

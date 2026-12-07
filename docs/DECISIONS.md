@@ -11,7 +11,7 @@ This document explains **why** each architectural choice was selected over the m
 | Criterion | Cloud Hypervisor (Chosen) | Firecracker |
 |---|---|---|
 | Runtime `virtio-blk-pci` hotplug | **Yes** (`PUT /api/v1/vm.add-disk`) | **No** (uses `virtio-mmio`, fixed device slots) |
-| Runtime `virtio-net` hotplug | **Yes** (`PUT /api/v1/vm.add-net`) | **No** |
+| Runtime `virtio-net-pci` hotplug | **Yes** (`PUT /api/v1/vm.add-net`) | **No** |
 | Lifecycle APIs (`boot`, `shutdown`, `pause`, `resume`, `snapshot`, `restore`) | **Yes** | **Yes** |
 | `virtio-vsock` | **Yes** | **Yes** |
 | Snapshot memory sharing | `MAP_PRIVATE` CoW + optional on-demand/prefault | `MAP_PRIVATE` CoW + UFFD |
@@ -57,7 +57,7 @@ This document explains **why** each architectural choice was selected over the m
 
 ## ADR-05: Universal Template Snapshot + PCI Hotplug vs. Per-Task Snapshots vs. Placeholder Slot Swapping
 
-**Decision:** Use **1 universal template snapshot (`S0`) + runtime `virtio-blk-pci` & `virtio-net` hotplug** as the primary fast path.
+**Decision:** Use **1 universal template snapshot (`S0`) + runtime `virtio-blk-pci` & `virtio-net-pci` hotplug** as the primary fast path.
 
 | Option | Storage | Kernel/VMM Complexity | Tradeoff |
 |---|---|---|---|
@@ -85,14 +85,14 @@ This document explains **why** each architectural choice was selected over the m
 
 ---
 
-## ADR-07: Hotplugged `virtio-net` vs. Pre-Attached NIC with Host Netns NAT
+## ADR-07: Hotplugged `virtio-net-pci` vs. Pre-Attached NIC with Host Netns NAT
 
-**Decision:** Use host bridge + per-VM TAP devices with NAT by default; in Stage 3 snapshot restore, **hotplug `virtio-net` (`vm.add-net`)** after resume.
+**Decision:** Use host bridge + per-VM TAP devices with NAT by default; in Stage 3 snapshot restore, **hotplug `virtio-net-pci` (`vm.add-net`)** after resume.
 
 **Why:**
 - Full outbound network access is required for real AI agents calling LLM APIs.
 - If a NIC were baked into `S0`, all restored clones would wake up with identical MAC/IP addresses and collide on the bridge.
-- Hotplugging `virtio-net` after `vm.resume` (matching `vm.add-disk`) avoids host network-namespace NAT complexity while giving every clone a clean, unique TAP, MAC, and IP.
+- Hotplugging `virtio-net-pci` after `vm.resume` (matching `vm.add-disk`) avoids host network-namespace NAT complexity while giving every clone a clean, unique TAP, MAC, and IP.
 
 ---
 

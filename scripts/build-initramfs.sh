@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# != 2 )); then
-    printf 'Usage: %s <init-binary> <output-cpio-gz>\n' "${0##*/}" >&2
+if (( $# > 2 )); then
+    printf 'Usage: %s [init-binary] [output-cpio-gz]\n' "${0##*/}" >&2
     exit 2
 fi
 
-init=$1
-output=$2
+init="${1:-target/x86_64-unknown-linux-musl/release/matrix-guest-agent}"
+output="${2:-${DATA_DIR:-./data}/assets/initramfs.cpio.gz}"
 staging=$(mktemp -d "${TMPDIR:-/tmp}/matrix-vm-initramfs.XXXXXX")
 archive=
 trap 'rm -rf -- "$staging"; if [[ -n $archive ]]; then rm -f -- "$archive"; fi' EXIT

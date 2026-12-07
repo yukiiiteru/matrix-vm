@@ -1,0 +1,204 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=1.55cm,top=1.4cm,bottom=1.45cm]{geometry}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK SC}
+\setCJKsansfont{Noto Sans CJK SC}
+\setCJKmonofont{Noto Sans Mono CJK SC}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{0F4C81}
+\definecolor{muted}{HTML}{475569}
+\definecolor{cBlueBg}{HTML}{EFF6FF}
+\definecolor{cBlueBd}{HTML}{3B82F6}
+\definecolor{cGreenBg}{HTML}{ECFDF5}
+\definecolor{cGreenBd}{HTML}{10B981}
+\definecolor{cAmberBg}{HTML}{FFFBEB}
+\definecolor{cAmberBd}{HTML}{F59E0B}
+\definecolor{cVioletBg}{HTML}{F5F3FF}
+\definecolor{cVioletBd}{HTML}{8B5CF6}
+\definecolor{cSlateBg}{HTML}{F8FAFC}
+\definecolor{cSlateBd}{HTML}{CBD5E1}
+
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+\titleformat{\section}{\large\bfseries\color{accent}}{\thesection.}{0.5em}{}
+\titlespacing*{\section}{0pt}{7.5pt plus 1.5pt minus 1.5pt}{3pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\setlist[itemize]{leftmargin=1.3em,itemsep=1.5pt,topsep=1.5pt,parsep=0pt}
+\captionsetup{font={small,color=muted},labelfont=bf,skip=4pt}
+\pagenumbering{arabic}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE\bfseries Matrix-VM：基于模板快照恢复与 EROFS 热插拔的 $T \times A$ Agent 沙箱方案\par}
+  \vspace{3pt}
+  {\small\color{muted} 技术备忘录 \textperiodcentered\ Cloud Hypervisor 微虚拟机运行时}
+\end{center}
+\vspace{-4pt}
+\noindent\rule{\linewidth}{0.6pt}
+\vspace{-2pt}
+
+\section{摘要}
+
+在 10 个 AI Agent 上运行 1,000 个任务（$10{,}000$ 种组合）面临尖锐的权衡：在沙箱启动时动态加载 Agent 耗时极长且会在每台 VM 中重复写入文件，而预构建 $T \times A$ 组合镜像会导致存储与重建成本组合爆炸。我们提出 \textbf{Matrix-VM}，通过恢复单一通用模板快照并在启动时热插拔只读任务层与 Agent 层来组装沙箱。在 5 个真实 SWE-bench Lite 任务 $\times$ 3 个真实 Agent 矩阵实测中，Matrix-VM 将任务层 EROFS 存储降低 \textbf{67\%}（$\sim$4.4 vs.\ $\sim$13.5\,GiB），\textbf{100\% 消除}每 VM $\sim$0.8\,GiB 的 Agent 重复写入（10,000 个存活实例可避免 $\sim$7.6\,TiB 重复拷贝），并将并发度 3 下的平均启动耗时降低 \textbf{97\%}（\textbf{$\sim$9.5\,s $\rightarrow$ 0.29\,s}，加速 \textbf{32.9$\times$}；较冷启动 EROFS 快 \textbf{2.9$\times$}）。
+
+\section{技术选型}
+
+\begin{table}[h!]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}l l l l l@{}}
+\toprule
+\textbf{方案} & \textbf{单 Agent / 单任务变更} & \textbf{存储复杂度} & \textbf{启动路径} & \textbf{主要局限} \\
+\midrule
+动态加载（基线） & 1 个压缩包 / 1 层 & $O(T+A)$ + 7.64\,TiB 重复 & 冷启动 + 解压 & 解压慢；无法共享页缓存 \\
+预构建 $T \times A$ & 1,000 / 10 次重建 & $O(T \times A)$ 镜像 & 冷启动 & 存储与构建组合爆炸 \\
+按任务快照 & 1 EROFS / 1 快照 & $O(T)$ 内存 + $O(A)$ & 任务快照恢复 & 快照体积重、失效范围大 \\
+\textbf{Matrix-VM} & \textbf{1 EROFS / 1 层} & \textbf{$O(T+A)$ + 1 快照} & \textbf{CoW 恢复 + 热插拔} & 需自包含 Agent；PCI 槽位 \\
+\bottomrule
+\end{tabular}
+\caption{$1{,}000 \times 10$ 规模下的沙箱设计对比。Matrix-VM 将构建与存储复杂度收敛至 $O(T+A)$ 并仅维护 1 个通用快照。}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Cloud Hypervisor vs.\ Firecracker：} Cloud Hypervisor 原生支持运行时 PCI 设备热插拔（块设备与网卡）和写时复制（CoW）快照恢复；Firecracker 缺乏运行时 PCI 热插拔，只能退而使用固定占位槽或按任务快照。
+  \item \textbf{通用模板恢复 vs.\ 冷启动：} 以 CoW 方式恢复单一无盘模板快照（$O(1)$）彻底省去了每次启动的 Linux 内核冷引导，同时无需维护 $O(T)$ 或 $O(T \times A)$ 份快照。
+  \item \textbf{分层只读 EROFS vs.\ 整包镜像或动态加载：} 内容寻址的任务层与自包含 Agent 镜像（$O(T+A)$）零拷贝直挂并跨 VM 共享宿主机页缓存——消除了动态加载的传输、解压与每 VM 重复拷贝，同时避免了预构建方案的 $O(T \times A)$ 重建爆炸。
+  \item \textbf{权衡与代价：} Agent 须自包含打包（自带运行时、依赖库与 CA 证书）；深层 OCI 镜像每层占用一个 PCI 槽位；宿主机冷页缓存首次读取仍需访问 NVMe。
+\end{itemize}
+
+\section{系统架构}
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  ctrl/.style={draw=accent!80!black, fill=cSlateBg, rounded corners=3pt, line width=0.8pt, align=center, minimum height=1.05cm, inner sep=4pt},
+  data/.style={draw=cSlateBd!90!black, fill=white, rounded corners=3pt, line width=0.75pt, align=center, minimum height=0.85cm, inner sep=4pt},
+  grp/.style={draw=muted!70, dashed, rounded corners=5pt, line width=0.8pt, inner sep=7pt},
+  arr/.style={-{Stealth[length=4.5pt,width=3.6pt]}, line width=0.85pt, draw=accent!85!black},
+  darr/.style={-{Stealth[length=4.2pt,width=3.4pt]}, line width=0.75pt, draw=muted, dashed},
+  badge/.style={circle, fill=accent, text=white, font=\tiny\bfseries\sffamily, inner sep=1.1pt}
+]
+  % Top row: Control Path
+  \node[ctrl, text width=2.2cm] (cli)
+    {\textbf{CLI 工具}\\{\scriptsize \texttt{matrixvm}}};
+
+  \node[ctrl, text width=2.7cm, right=1.2cm of cli] (daemon)
+    {\textbf{宿主机守护进程}\\{\scriptsize \texttt{matrixvmd}}};
+
+  \node[ctrl, fill=cGreenBg, draw=cGreenBd!85!black, text width=2.9cm, right=1.6cm of daemon] (ch)
+    {\textbf{Cloud Hypervisor}\\{\scriptsize 每实例 VMM}};
+
+  \node[ctrl, fill=cGreenBg, draw=cGreenBd!85!black, text width=2.8cm, right=1.35cm of ch] (ga)
+    {\textbf{Guest Agent}\\{\scriptsize PID 1 (vsock)}};
+
+  % Bottom row: Storage & Sandbox Data Plane
+  \node[data, fill=cBlueBg, draw=cBlueBd!80!black, text width=2.55cm, below=1.0cm of cli, xshift=0.25cm] (erofs)
+    {\textbf{EROFS 仓库} {\scriptsize $O(T\!+\!A)$}\\{\scriptsize 任务层与 Agent 镜像}};
+
+  \node[data, fill=cAmberBg, draw=cAmberBd!85!black, text width=2.75cm, right=0.45cm of erofs] (s0rw)
+    {\textbf{$S_0$ ($O(1)$) 与 \texttt{rw.ext4}}\\{\scriptsize 通用模板 + 稀疏可写盘}};
+
+  \node[data, fill=white, draw=cGreenBd!75!black, text width=6.1cm, below=1.0cm of ch, xshift=1.95cm] (root)
+    {\textbf{沙箱根文件系统（OverlayFS）与工作负载}\\{\scriptsize 下层：只读任务 EROFS \;\textbar\; 上层：持久化 \texttt{rw.ext4} \;\textbar\; 只读 Agent 挂载}};
+
+  \begin{scope}[on background layer]
+    \node[grp, fill=cSlateBg!60, fit=(ch)(ga)(root),
+          label={[font=\scriptsize\bfseries\sffamily, text=muted, anchor=south east, inner sep=2pt]north east:MicroVM 实例}] (vm) {};
+  \end{scope}
+
+  % Numbered control arrows
+  \draw[arr] (cli.east) -- node[badge, above=2pt] {1} node[below=1.5pt, font=\tiny\sffamily, text=muted] {HTTP/UDS} (daemon.west);
+  \draw[arr] (daemon.south) -- node[badge, right=2pt] {2} node[left=2pt, font=\tiny\sffamily, text=muted] {克隆可写盘} (daemon.south |- s0rw.north);
+  \draw[arr] ([yshift=6pt]daemon.east) -- node[badge, above=2pt] {3} node[below=1pt, font=\tiny\sffamily, text=muted] {恢复 + 热插拔} ([yshift=6pt]ch.west);
+  \draw[arr] (ch.east) -- node[badge, above=2pt] {4} node[below=1.5pt, font=\tiny\sffamily, text=muted] {vsock RPC} (ga.west);
+  \draw[arr] (ga.south) -- node[badge, right=2pt] {5} node[left=2pt, font=\tiny\sffamily, text=muted] {挂载并执行} (ga.south |- root.north);
+
+  % Storage-to-VMM attachment arrows
+  \coordinate (bus) at ([xshift=0.55cm]s0rw.east);
+  \draw[darr] (s0rw.east) -- (bus) |- ([yshift=-11pt]ch.west);
+  \draw[darr] (erofs.south) -- ++(0,-0.24) -| (bus) |- ([yshift=-11pt]ch.west);
+  \node[font=\tiny\sffamily, text=muted, anchor=north] at ([xshift=-0.2cm,yshift=-0.36cm]s0rw.south) {挂载 CoW 内存并热插拔只读/可写块设备};
+\end{tikzpicture}
+\caption{系统总体架构：上方为控制路径（步骤 1--5），下方为只读/可写存储平面与沙箱数据面。}
+\end{figure}
+
+\textbf{核心组件：}
+\begin{itemize}
+  \item \textbf{CLI 工具（\texttt{matrixvm}）：} 用户与基准测试入口，发起生命周期管理、命令执行与交互式 PTY 请求。
+  \item \textbf{宿主机守护进程（\texttt{matrixvmd}）：} 统一管理镜像、模板快照、隔离网络、每实例可写盘及审计/耗时日志。
+  \item \textbf{存储平面：} 内容寻址的任务与 Agent EROFS 镜像（$O(T+A)$）、单一模板快照（$S_0$）及每 VM 稀疏 \texttt{rw.ext4}。
+  \item \textbf{Cloud Hypervisor 与 Guest Agent：} 每实例 VMM 负责 CoW 恢复与 PCI 热插拔；静态 PID-1 Guest Agent 负责磁盘挂载、网络配置及隔离执行。
+\end{itemize}
+
+\textbf{实例启动流程：}
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=1.5pt,parsep=0pt]
+  \item \textbf{发起请求：} CLI 通过 HTTP/UDS 向宿主机守护进程发送恢复请求（指定 $S_0$、任务与 Agent）。
+  \item \textbf{准备资源：} 守护进程克隆稀疏可写盘并分配隔离的宿主机虚拟网卡。
+  \item \textbf{恢复与热插拔：} 守护进程启动 Cloud Hypervisor，以 CoW 恢复 $S_0$，并热插拔任务/Agent EROFS、\texttt{rw.ext4} 与网卡。
+  \item \textbf{Guest 配置：} 守护进程通过 vsock 通知 PID-1 Guest Agent 重播熵池、挂载 OverlayFS 与只读 Agent 并配置网络。
+  \item \textbf{就绪执行：} 沙箱进入就绪态，支持命令或交互式 PTY 执行；写入内容保存在 \texttt{rw.ext4} 中，跨关机与重启持久化。
+\end{enumerate}
+
+\section{测试数据}
+
+\begin{itemize}
+  \item \textbf{测试平台：} 24 核 x86\_64 Linux 7.3 宿主机、30\,GiB 内存、NVMe SSD、Cloud Hypervisor v55.0、热宿主机页缓存。
+  \item \textbf{负载、存储与变更成本：} 5 个 SWE-bench Lite 任务（各 11 层；55 次引用对应 21 个唯一层）$\times$ 3 个真实 harness（\texttt{codex-cli} $\sim$0.28\,GiB / 0.35\,s；\texttt{claude-code} $\sim$1.0\,GiB / 1.17\,s；\texttt{deepseek-harness} $\sim$1.1\,GiB / 2.63\,s）= 15 台 VM（2\,vCPU、1\,GiB）。宿主机实测 EROFS 层总计 \textbf{4.40\,GiB 唯一存储} vs.\ \textbf{13.46\,GiB 朴素存储}（来源：宿主机层文件；$1 - 4.40/13.46 = \mathbf{67.3\%}$ 节省）。重建 1 个 harness 需 \textbf{0.35--2.63\,s}（\texttt{report.json}）；转换 1 个任务增量层（75--593\,MiB EROFS）需 \textbf{0.48--3.20\,s}（宿主机实测；当前注册流程仍会对传入基础层重新哈希）。
+  \item \textbf{测量方法与范围：} 启动延迟计至 VM 就绪（校验之前）；吞吐量按包含校验（Agent CLI + Python 导入）与清理在内的整批速率计算（来源：\texttt{bench-report.py} JSON）。动态基线经本地 HTTP 通过 Python \texttt{tarfile} 流式解压（规避 GNU \texttt{tar} 的 OverlayFS 缺陷）并执行只读 \texttt{chmod} 与 \texttt{du}；冷启动 EROFS $\rightarrow$ 快照恢复对比（$839/288 = \mathbf{2.91\times}$，\texttt{c=3}；$1{,}358/456 = \mathbf{2.98\times}$，\texttt{c=15}）独立验证了模板快照与热插拔收益。微虚拟机、任务与 harness 均为真实环境；离线夹具为合成测试，完整 Agent 轨迹不在基准范围内，多机调度为演进方案。所有模式均 \textbf{15/15 全部通过}。
+\end{itemize}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}l r r r r r r@{}}
+\toprule
+\textbf{模式} & \textbf{并发度} & \textbf{均值 (ms)} & \textbf{p50 (ms)} & \textbf{p95 (ms)} & \textbf{吞吐量} & \textbf{每 VM 重复} \\
+\midrule
+动态加载 & 3 & 9,478.3 & 5,776.2 & 20,672.0 & 0.24\,/s & 800.6\,MiB \\
+冷启动 + EROFS & 3 & 839.1 & 838.0 & 861.6 & 2.49\,/s & 0\,B \\
+\textbf{快照恢复 + 热插拔} & \textbf{3} & \textbf{288.2} & \textbf{291.0} & \textbf{314.6} & \textbf{3.58\,/s} & \textbf{0\,B} \\
+\midrule
+动态加载（高压） & 15 & 13,038.2 & 9,524.6 & 25,498.5 & 0.57\,/s & 800.6\,MiB \\
+冷启动 + EROFS（高压） & 15 & 1,357.8 & 1,374.6 & 1,548.4 & 6.71\,/s & 0\,B \\
+\textbf{快照恢复 + 热插拔（高压）} & \textbf{15} & \textbf{455.5} & \textbf{459.9} & \textbf{481.0} & \textbf{9.84\,/s} & \textbf{0\,B} \\
+\bottomrule
+\end{tabular}
+\caption{5 SWE-bench Lite $\times$ 3 真实 Agent harness 的三路端到端启动基准（每轮 15 台 VM，0 失败）。}
+\end{table}
+
+\textbf{最耗时阶段与计算公式（并发度 3 实测均值，来源：\texttt{report.json}）：}
+\begin{itemize}
+  \item \textbf{动态加载：} 传输与解压占 \textbf{8,630\,ms}（$8{,}630/9{,}478 = \mathbf{91.0\%}$），冷启动仅 849\,ms；推算至 10,000 台存活 VM，每 VM 重复写入为 $800.6\,\mathrm{MiB}\times 10{,}000/1024^2 = \mathbf{7.64\,\mathrm{TiB}}$。并发 15 竞争下总就绪 p95 升至 \textbf{25.5\,s}（加载 p95 为 24.0\,s）。
+  \item \textbf{冷启动 + EROFS：} 等待内核引导与 vsock 就绪占 \textbf{720\,ms}（$720/839 = \mathbf{85.8\%}$）。
+  \item \textbf{快照恢复 + 热插拔：} 13 个热插拔设备的串行挂载占 \textbf{185\,ms}（$185/288 = \mathbf{64.2\%}$），网络分配（\textbf{14\,ms}）、CoW 恢复（\textbf{7\,ms}）与热插拔（\textbf{6\,ms}）极小；整体较动态基线加速 $9{,}478/288 = \mathbf{32.9\times}$（降低 97.0\%），较冷启动 EROFS 加速 $839/288 = \mathbf{2.91\times}$。单层 256\,MiB 镜像总恢复 \textbf{150\,ms}（$689/150 = \mathbf{4.6\times}$）。
+\end{itemize}
+
+\section{潜在瓶颈}
+
+\begin{itemize}
+  \item \textbf{宿主机内存（首要并发瓶颈）：} 分批运行可在单机完成 10,000 次组合，但在 30\,GiB 宿主机上\textbf{同时}运行活跃 1\,GiB 实例时，一旦 Guest 触及大部分分配内存，物理内存将最先耗尽并驱逐共享 EROFS 页缓存。
+  \item \textbf{单 VM PCI 槽位上限（首要单实例瓶颈）：} 即使在低并发下，Cloud Hypervisor 单 PCI 总线约 25--30 个热插拔槽位也会限制深层 OCI 镜像并带来线性挂载延迟。
+  \item \textbf{冷 NVMe IOPS 与单机控制面上限：} 未命中页缓存的 EROFS 读取与高强度编译会争抢本地 SSD 带宽；数千 VM 规模下，单个 \texttt{/16} 子网（65,534 IP）、网桥/conntrack 表与单守护进程会成为瓶颈。
+\end{itemize}
+
+\section{未来展望}
+
+由于宿主机守护进程已是消费不可变、内容寻址构件的 HTTP 节点代理，向多机分布式集群演进无需重写微虚拟机运行时，只需在外围新增三类组件：无状态的\textbf{任务亲和调度器}（按任务或基础层摘要一致性哈希，让同一任务的 10 个 Agent 共享同一节点的热 EROFS 页缓存）、配合节点本地 NVMe LRU 缓存的\textbf{共享对象存储}（将超过 8 层的深层 OCI 栈合并为 2--4 个 EROFS 分带），以及\textbf{可迁移状态与集中遥测同步}（在关机或暂停时上传稀疏可写盘增量及审计/耗时日志，实现跨节点恢复与集群级治理）。
+
+\end{document}

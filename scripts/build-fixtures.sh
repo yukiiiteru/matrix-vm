@@ -38,7 +38,7 @@ for task in task-alpha task-beta base-rootfs; do
     for path in "${libraries[@]}"; do
         install -D -m 0755 -- "$path" "$root$path"
     done
-    for applet in sh which cat ls echo touch mkdir ping ps env uname; do
+    for applet in sh which cat ls echo touch mkdir ping ps env uname mktemp rm wget tar chmod du test; do
         ln -sfnT -- busybox "$root/bin/$applet"
     done
 

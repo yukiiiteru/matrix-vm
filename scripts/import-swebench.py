@@ -96,10 +96,29 @@ def convert_layer_to_erofs(tar_gz: pathlib.Path, erofs_path: pathlib.Path) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--socket", default="/tmp/matrixvmd.sock")
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("MATRIXVM_SOCKET", "/run/matrix-vm/matrixvmd.sock"),
+    )
     parser.add_argument("--cli", default="./target/release/matrixvm")
     parser.add_argument("--cache-dir", default="./data/oci-cache")
+    parser.add_argument("--tag", default="latest", help="OCI image tag to pull")
+    parser.add_argument(
+        "--task",
+        action="append",
+        metavar="NAME=REPO",
+        help="Repeatable task mapping (defaults to first 5 SWE-bench Lite tasks)",
+    )
     args = parser.parse_args()
+
+    tasks = DEFAULT_TASKS
+    if args.task:
+        tasks = []
+        for item in args.task:
+            if "=" not in item:
+                parser.error(f"invalid --task {item!r}: expected NAME=REPO")
+            task_name, repo = item.split("=", 1)
+            tasks.append((task_name, repo))
 
     cache = pathlib.Path(args.cache_dir).resolve()
     blobs_dir = cache / "blobs"
@@ -107,10 +126,10 @@ def main() -> None:
     empty_dir = cache / "empty-top"
     empty_dir.mkdir(parents=True, exist_ok=True)
 
-    for task_name, repo in DEFAULT_TASKS:
-        print(f"\n=== Importing {task_name} ({repo}) ===", flush=True)
+    for task_name, repo in tasks:
+        print(f"\n=== Importing {task_name} ({repo}:{args.tag}) ===", flush=True)
         token = get_token(repo)
-        man = get_json(f"https://registry-1.docker.io/v2/{repo}/manifests/latest", token, ACCEPT)
+        man = get_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{args.tag}", token, ACCEPT)
         if "manifests" in man:
             amd64 = [m for m in man["manifests"] if m.get("platform", {}).get("architecture") == "amd64"][0]
             man = get_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{amd64['digest']}", token, ACCEPT)
@@ -166,7 +185,7 @@ def main() -> None:
             print(res.stderr, file=sys.stderr)
             sys.exit(res.returncode)
 
-    print("\nAll 5 SWE-bench Lite tasks imported!", flush=True)
+    print(f"\nAll {len(tasks)} task(s) imported!", flush=True)
 
 
 if __name__ == "__main__":
